@@ -788,7 +788,7 @@ fun PrismKeyUI(
                 }
                     // ---------- EMOJI POPUP (floating glass, revealed over the keys) ----------
                     Box(Modifier.matchParentSize()) {
-                        AnimatedVisibility(
+                        PopupReveal(
                             visible = emojiOpen && emojiSearch == null,
                             modifier = Modifier
                                 .align(Alignment.TopEnd)
@@ -853,6 +853,18 @@ fun PrismKeyUI(
             }
         }
     }
+}
+
+/** AnimatedVisibility called where no layout scope is in reach (inside a Box that sits in a Column the call is ambiguous). */
+@Composable
+private fun PopupReveal(
+    visible: Boolean,
+    modifier: Modifier,
+    enter: androidx.compose.animation.EnterTransition,
+    exit: androidx.compose.animation.ExitTransition,
+    content: @Composable androidx.compose.animation.AnimatedVisibilityScope.() -> Unit
+) {
+    AnimatedVisibility(visible = visible, modifier = modifier, enter = enter, exit = exit, content = content)
 }
 
 private fun togglePanel(current: OverlayPanel, target: OverlayPanel): OverlayPanel =
