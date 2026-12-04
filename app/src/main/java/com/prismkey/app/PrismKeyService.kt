@@ -1,0 +1,748 @@
+package com.prismkey.app
+
+import android.content.ClipDescription
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.SharedPreferences
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.graphics.Rect
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.GradientDrawable
+import android.inputmethodservice.InputMethodService
+import android.media.AudioManager
+import android.net.Uri
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.view.KeyEvent
+import android.view.View
+import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
+import android.widget.Toast
+import androidx.core.view.inputmethod.EditorInfoCompat
+import androidx.core.view.inputmethod.InputConnectionCompat
+import androidx.core.view.inputmethod.InputContentInfoCompat
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.ViewModelStoreOwner
+import androidx.lifecycle.setViewTreeLifecycleOwner
+import androidx.lifecycle.setViewTreeViewModelStoreOwner
+import androidx.savedstate.SavedStateRegistry
+import androidx.savedstate.SavedStateRegistryController
+import androidx.savedstate.SavedStateRegistryOwner
+import androidx.savedstate.setViewTreeSavedStateRegistryOwner
+import com.prismkey.app.data.KeyboardSettings
+import com.prismkey.app.data.PrefsManager
+import com.prismkey.app.data.QuickNote
+import com.prismkey.app.data.SnippetItem
+import com.prismkey.app.engine.AppContextMode
+import com.prismkey.app.engine.GeminiAiClient
+import com.prismkey.app.engine.ClipImage
+import com.prismkey.app.engine.ClipPopup
+import com.prismkey.app.engine.EmojiData
+import com.prismkey.app.engine.KeyboardFeatures
+import com.prismkey.app.engine.Suggestion
+import com.prismkey.app.engine.WordEngine
+import com.prismkey.app.ui.PrismKeyUI
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+
+class PrismKeyService :
+    InputMethodService(),
+    LifecycleOwner,
+    ViewModelStoreOwner,
+    SavedStateRegistryOwner {
+
+    private val lifecycleRegistry = LifecycleRegistry(this)
+    private val store = ViewModelStore()
+    private val savedStateRegistryController = SavedStateRegistryController.create(this)
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+
+    override val lifecycle: Lifecycle get() = lifecycleRegistry
+    override val viewModelStore: ViewModelStore get() = store
+    override val savedStateRegistry: SavedStateRegistry get() = savedStateRegistryController.savedStateRegistry
+
+    private lateinit var prefs: PrefsManager
+    private lateinit var clipboardManager: ClipboardManager
+    private lateinit var engine: WordEngine
+    private lateinit var emojiData: EmojiData
+
+    private val clipPopupState = mutableStateOf<ClipPopup?>(null)
+    private val clipImagesState = mutableStateOf<List<ClipImage>>(emptyList())
+    private val emojiSuggestionsState = mutableStateOf<List<String>>(emptyList())
+    private var lastClipPopup: ClipPopup? = null
+    private var lastClipTime = 0L
+    private var clipSeq = 0L
+    private val clipPopupHide = Runnable { clipPopupState.value = null }
+
+    /** chip text -> how to apply it (how many chars to replace, whether to add a space) */
+    private val suggestionMap = HashMap<String, Suggestion>()
+
+    private class AutoFix(val original: String, val fixed: String)
+    private var lastAuto: AutoFix? = null
+
+    private val previewTextState = mutableStateOf("")
+    private val translatedPreviewState = mutableStateOf<String?>(null)
+    private val isAiLoadingState = mutableStateOf(false)
+    private val enToMmState = mutableStateOf(true)
+    private val appContextState = mutableStateOf(AppContextMode.GENERAL)
+    private val suggestionsState = mutableStateOf<List<String>>(emptyList())
+    private val clipboardState = mutableStateOf<List<String>>(emptyList())
+    private val notesState = mutableStateOf<List<QuickNote>>(emptyList())
+    private val snippetsState = mutableStateOf<List<SnippetItem>>(emptyList())
+    private val settingsState = mutableStateOf(KeyboardSettings())
+    private var pendingVoice: String? = null
+    private var composeView: ComposeView? = null
+    private var panelBounds: Rect? = null
+
+    // --- typing speed: keep the key-down path as short as possible ---------------------------
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private val previewRunnable = Runnable { refreshPreviewNow() }
+    private var cachedVibrator: Vibrator? = null
+    private var cachedAudio: AudioManager? = null
+
+    private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+        settingsState.value = prefs.loadKeyboardSettings()
+        applyWindowBlur()
+    }
+
+    private val clipListener = ClipboardManager.OnPrimaryClipChangedListener { onClipChanged() }
+
+    private fun onClipChanged() {
+        val clip = try { clipboardManager.primaryClip } catch (e: Exception) { null }
+        if (clip == null || clip.itemCount == 0) return
+        val item = clip.getItemAt(0)
+        val desc = clip.description
+        val uri = item.uri
+        var imageMime: String? = null
+        if (uri != null) {
+            for (i in 0 until desc.mimeTypeCount) {
+                val m = desc.getMimeType(i)
+                if (m.startsWith("image/")) {
+                    imageMime = m
+                    break
+                }
+            }
+        }
+        if (uri != null && imageMime != null) {
+            captureImageClip(uri, imageMime)
+        } else {
+            val text = item.coerceToText(this)?.toString()
+            if (!text.isNullOrBlank()) {
+                prefs.addClipboardItem(text)
+                clipboardState.value = prefs.getClipboardHistory()
+                showClipPopup(ClipPopup(++clipSeq, text, null))
+            }
+        }
+    }
+
+    /** Photos / screenshots: decode a small thumbnail off the main thread, then show the popup. */
+    private fun captureImageClip(uri: Uri, mime: String) {
+        Thread {
+            val bmp = try {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+                var sample = 1
+                val side = maxOf(bounds.outWidth, bounds.outHeight)
+                while (side / sample > 480) sample *= 2
+                val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+                contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+            } catch (e: Exception) {
+                null
+            }
+            if (bmp != null) {
+                uiHandler.post {
+                    val img = ClipImage(uri, mime, bmp)
+                    clipImagesState.value = (listOf(img) + clipImagesState.value.filter { it.uri != uri }).take(8)
+                    showClipPopup(ClipPopup(++clipSeq, null, img))
+                }
+            }
+        }.start()
+    }
+
+    private fun showClipPopup(p: ClipPopup) {
+        lastClipPopup = p
+        lastClipTime = android.os.SystemClock.uptimeMillis()
+        clipPopupState.value = p
+        uiHandler.removeCallbacks(clipPopupHide)
+        uiHandler.postDelayed(clipPopupHide, 20000L)
+    }
+
+    private fun dismissClipPopup() {
+        uiHandler.removeCallbacks(clipPopupHide)
+        clipPopupState.value = null
+        lastClipPopup = null
+    }
+
+    private fun pasteClipPopup() {
+        val p = clipPopupState.value ?: return
+        vibrateLight()
+        val img = p.image
+        val txt = p.text
+        if (img != null) pasteImage(img)
+        else if (txt != null) {
+            currentInputConnection?.commitText(txt, 1)
+            updatePreviewAndSuggestions()
+        }
+        dismissClipPopup()
+    }
+
+    private fun pasteImage(img: ClipImage) {
+        val ic = currentInputConnection ?: return
+        val ei = currentInputEditorInfo ?: return
+        val accepted = EditorInfoCompat.getContentMimeTypes(ei)
+        val ok = accepted.any { ClipDescription.compareMimeTypes(img.mime, it) }
+        if (!ok) {
+            Toast.makeText(this, "ဒီနေရာက ဓာတ်ပုံ paste မလက်ခံပါ", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val info = InputContentInfoCompat(img.uri, ClipDescription("image", arrayOf(img.mime)), null)
+        val flags = if (Build.VERSION.SDK_INT >= 25) InputConnectionCompat.INPUT_CONTENT_GRANT_READ_URI_PERMISSION else 0
+        val done = InputConnectionCompat.commitContent(ic, ei, info, flags, null)
+        if (!done) Toast.makeText(this, "ဓာတ်ပုံ paste မရပါ", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun pickEmoji(e: String) {
+        vibrateLight()
+        val ic = currentInputConnection ?: return
+        lastAuto = null
+        val before = ic.getTextBeforeCursor(1, 0)?.toString() ?: ""
+        ic.commitText(if (before.isNotEmpty() && !before.last().isWhitespace()) " $e" else e, 1)
+        updatePreviewAndSuggestions()
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        savedStateRegistryController.performRestore(null)
+        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
+
+        prefs = PrefsManager(this)
+        engine = WordEngine(this)
+        emojiData = EmojiData(this)
+        clipboardManager = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboardManager.addPrimaryClipChangedListener(clipListener)
+        instance = this
+        prefs.registerChangeListener(prefListener)
+        refreshLocalData()
+    }
+
+    private fun refreshLocalData() {
+        clipboardState.value = prefs.getClipboardHistory()
+        notesState.value = prefs.getQuickNotes()
+        snippetsState.value = prefs.getSnippets()
+        settingsState.value = prefs.loadKeyboardSettings()
+    }
+
+    override fun onCreateInputView(): View {
+        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
+        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
+
+        window?.window?.let { win ->
+            win.decorView.setViewTreeLifecycleOwner(this)
+            win.decorView.setViewTreeViewModelStoreOwner(this)
+            win.decorView.setViewTreeSavedStateRegistryOwner(this)
+        }
+
+        applyWindowBlur()
+
+        return ComposeView(this).apply {
+            composeView = this
+            setBackgroundColor(Color.TRANSPARENT)
+            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+            setViewTreeLifecycleOwner(this@PrismKeyService)
+            setViewTreeViewModelStoreOwner(this@PrismKeyService)
+            setViewTreeSavedStateRegistryOwner(this@PrismKeyService)
+
+            setContent {
+                PrismKeyUI(
+                    settings = settingsState.value,
+                    previewText = previewTextState.value,
+                    translatedPreview = translatedPreviewState.value,
+                    isAiLoading = isAiLoadingState.value,
+                    enToMm = enToMmState.value,
+                    suggestions = suggestionsState.value,
+                    clipboardHistory = clipboardState.value,
+                    quickNotes = notesState.value,
+                    snippets = snippetsState.value,
+                    onKeyPress = { handleKeyInput(it) },
+                    onBackspace = { handleBackspace() },
+                    onDeleteWord = { handleDeleteWord() },
+                    onEnter = { handleEnter() },
+                    onSpace = { handleSpace() },
+                    onMoveCursor = { delta -> handleMoveCursor(delta) },
+                    onToggleTranslateDir = { enToMmState.value = !enToMmState.value },
+                    onTranslateTrigger = { triggerInlineTranslate() },
+                    onApplyTranslated = { applyReplacementText(it) },
+                    onAiRewrite = { style -> triggerAiRewrite(style) },
+                    onPasteText = { text ->
+                        vibrateLight()
+                        currentInputConnection?.commitText(text, 1)
+                        updatePreviewAndSuggestions()
+                    },
+                    onClearClipboard = {
+                        prefs.clearClipboardHistory()
+                        clipboardState.value = emptyList()
+                    },
+                    onAddQuickNote = { text ->
+                        prefs.addQuickNote(text)
+                        notesState.value = prefs.getQuickNotes()
+                    },
+                    onDeleteQuickNote = { id ->
+                        prefs.deleteQuickNote(id)
+                        notesState.value = prefs.getQuickNotes()
+                    },
+                    onVoice = { isMyanmar ->
+                        val intent = Intent(this@PrismKeyService, VoiceInputActivity::class.java).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            putExtra(VoiceInputActivity.EXTRA_LANG, if (isMyanmar) "my-MM" else "en-US")
+                        }
+                        startActivity(intent)
+                    },
+                    onPositionChange = { pos ->
+                        prefs.saveKeyboardSettings(settingsState.value.copy(posX = pos))
+                    },
+                    onOpenSettings = {
+                        val intent = Intent(this@PrismKeyService, MainActivity::class.java).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        startActivity(intent)
+                    },
+                    clipPopup = clipPopupState.value,
+                    clipImages = clipImagesState.value,
+                    emojiData = emojiData,
+                    emojiSuggestions = emojiSuggestionsState.value,
+                    onPasteClipPopup = { pasteClipPopup() },
+                    onDismissClipPopup = { dismissClipPopup() },
+                    onPasteImage = { pasteImage(it) },
+                    onEmojiPick = { pickEmoji(it) },
+                    appContext = appContextState.value,
+                    onSuggestionPick = { text -> pickSuggestion(text) },
+                    onPanelBounds = { r ->
+                        if (panelBounds != r) {
+                            panelBounds = r
+                            // make the system re-read the touchable region
+                            composeView?.post { composeView?.requestLayout() }
+                        }
+                    }
+                )
+            }
+        }
+    }
+
+    override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
+        super.onStartInputView(info, restarting)
+        if (lifecycleRegistry.currentState == Lifecycle.State.STARTED) {
+            lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
+        }
+        refreshLocalData()
+        applyWindowBlur()
+        makeWindowTransparent()
+        pendingVoice?.let { text ->
+            currentInputConnection?.commitText("$text ", 1)
+            pendingVoice = null
+        }
+        appContextState.value = KeyboardFeatures.detectAppContext(info?.packageName)
+        val lp = lastClipPopup
+        if (lp != null && android.os.SystemClock.uptimeMillis() - lastClipTime < 90000L) showClipPopup(lp)
+        translatedPreviewState.value = null
+        flushPreview()
+    }
+
+    override fun onFinishInputView(finishingInput: Boolean) {
+        super.onFinishInputView(finishingInput)
+        engine.flush()
+        if (lifecycleRegistry.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
+        }
+    }
+
+    override fun onDestroy() {
+        uiHandler.removeCallbacks(previewRunnable)
+        engine.flush()
+        clipboardManager.removePrimaryClipChangedListener(clipListener)
+        prefs.unregisterChangeListener(prefListener)
+        if (instance === this) instance = null
+        serviceScope.cancel()
+        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
+        store.clear()
+        super.onDestroy()
+    }
+
+    // --- Myanmar typing: E-vowel (ေ) can be typed first, like Gboard -------------------------
+    private fun isMyConsonant(c: Char) =
+        c in '\u1000'..'\u1021' || c == '\u1025' || c == '\u1027' || c == '\u103F'
+
+    private fun isMyMedial(c: Char) = c in '\u103B'..'\u103E'
+
+    /** Returns true when the key was handled by re-ordering around a trailing "ေ". */
+    private fun handleMyanmarOrder(ic: android.view.inputmethod.InputConnection, key: String): Boolean {
+        if (key.length != 1) return false
+        val k = key[0]
+        if (!isMyConsonant(k) && !isMyMedial(k)) return false
+        val before = ic.getTextBeforeCursor(2, 0)?.toString() ?: return false
+        if (before.isEmpty() || before.last() != '\u1031') return false
+        val prev = if (before.length >= 2) before[before.length - 2] else ' '
+        val attached = isMyConsonant(prev) || isMyMedial(prev) // the ေ already belongs to a consonant
+        return if (!attached && isMyConsonant(k)) {
+            // ေ was typed first -> put the consonant in front of it
+            ic.beginBatchEdit()
+            ic.deleteSurroundingText(1, 0)
+            ic.commitText(key + "\u1031", 1)
+            ic.endBatchEdit()
+            true
+        } else if (attached && isMyMedial(k)) {
+            // medial typed after ေ -> it belongs between consonant and ေ
+            ic.beginBatchEdit()
+            ic.deleteSurroundingText(1, 0)
+            ic.commitText(key + "\u1031", 1)
+            ic.endBatchEdit()
+            true
+        } else false
+    }
+
+    /** Canonical Unicode order inside one syllable: medials, ေ, upper vowels, lower vowels, ာ, ံ, ်, ့, း */
+    private fun myRank(c: Char): Int = when (c) {
+        '\u103B' -> 10
+        '\u103C' -> 11
+        '\u103D' -> 12
+        '\u103E' -> 13
+        '\u1031' -> 20
+        '\u102D', '\u102E', '\u1032' -> 30
+        '\u102F', '\u1030' -> 40
+        '\u102B', '\u102C' -> 50
+        '\u1036' -> 60
+        '\u103A' -> 70
+        '\u1037' -> 80
+        '\u1038' -> 90
+        else -> -1
+    }
+
+    /** Whatever order the signs were typed in, store them in the correct Unicode order (ှ, ွ, ု, ိ ...). */
+    private fun normalizeMyanmarTail(ic: InputConnection, key: String) {
+        val first = key.firstOrNull() ?: return
+        if (first == '\u1031' || myRank(first) < 0) return
+        val before = ic.getTextBeforeCursor(12, 0)?.toString() ?: return
+        var start = before.length
+        while (start > 0 && myRank(before[start - 1]) >= 0) start--
+        val run = before.substring(start)
+        if (run.length < 2) return
+        val sorted = String(run.toCharArray().sortedBy { myRank(it) }.toCharArray())
+        if (sorted != run) {
+            ic.beginBatchEdit()
+            ic.deleteSurroundingText(run.length, 0)
+            ic.commitText(sorted, 1)
+            ic.endBatchEdit()
+        }
+    }
+
+    private fun handleKeyInput(key: String) {
+        val ic = currentInputConnection ?: return
+        lastAuto = null
+        if (!handleMyanmarOrder(ic, key)) ic.commitText(key, 1)
+        normalizeMyanmarTail(ic, key)
+        vibrateLight()
+        if (translatedPreviewState.value != null) translatedPreviewState.value = null
+
+        // Inline calculator ("15000*3=") is the only case that needs to read the text back immediately.
+        if (key == "=") {
+            val before = ic.getTextBeforeCursor(80, 0)?.toString() ?: ""
+            val mathResult = KeyboardFeatures.evaluateInlineMath(before)
+            if (mathResult != null) {
+                ic.deleteSurroundingText(mathResult.first, 0)
+                ic.commitText(mathResult.second, 1)
+            }
+        }
+
+        updatePreviewAndSuggestions()
+    }
+
+    private fun previousWordOf(before: String): String? {
+        val trimmed = before.trimEnd()
+        if (trimmed.isEmpty()) return null
+        val w = trimmed.substringAfterLast(' ').substringAfterLast('\n')
+        return w.takeLastWhile { it.isLetter() || it == '\'' }.ifEmpty { null }
+    }
+
+    private fun handleSpace() {
+        vibrateLight()
+        val ic = currentInputConnection ?: return
+        val before = ic.getTextBeforeCursor(60, 0)?.toString() ?: ""
+        val lastToken = before.substringAfterLast(' ').substringAfterLast('\n')
+        lastAuto = null
+
+        val matchedSnippet = if (lastToken.isEmpty()) null else snippetsState.value.firstOrNull {
+            it.trigger.trim().isNotEmpty() && it.trigger.trim().equals(lastToken.trim(), ignoreCase = true)
+        }
+        if (matchedSnippet != null) {
+            ic.deleteSurroundingText(lastToken.length, 0)
+            ic.commitText(matchedSnippet.content + " ", 1)
+        } else {
+            val word = lastToken.takeLastWhile { it.isLetter() || it == '\'' }
+            val prevBefore = before.dropLast(lastToken.length)
+            val prevWord = previousWordOf(prevBefore)
+            var done = false
+            if (settingsState.value.autoCorrect && word.isNotEmpty() && word.length == lastToken.length) {
+                val fixed = engine.correct(word)
+                if (fixed != null) {
+                    val cased = if (word.all { it.isUpperCase() }) fixed.uppercase() else fixed
+                    ic.deleteSurroundingText(word.length, 0)
+                    ic.commitText("$cased ", 1)
+                    lastAuto = AutoFix(word, cased)
+                    engine.learn(prevWord, cased)
+                    done = true
+                }
+            }
+            if (!done) {
+                ic.commitText(" ", 1)
+                if (word.isNotEmpty()) engine.learn(prevWord, word)
+            }
+        }
+        updatePreviewAndSuggestions()
+    }
+
+    private fun pickSuggestion(text: String) {
+        vibrateLight()
+        val ic = currentInputConnection ?: return
+        val before = ic.getTextBeforeCursor(60, 0)?.toString() ?: ""
+        val token = before.substringAfterLast(' ').substringAfterLast('\n')
+        val sg = suggestionMap[text]
+        val replaceLen = sg?.replaceLen ?: token.length
+        val addSpace = sg?.appendSpace ?: true
+        if (replaceLen > 0) ic.deleteSurroundingText(replaceLen.coerceAtMost(before.length), 0)
+        ic.commitText(if (addSpace) "$text " else text, 1)
+        lastAuto = null
+        val prevWord = previousWordOf(before.dropLast(token.length))
+        engine.learn(prevWord, text)
+        translatedPreviewState.value = null
+        updatePreviewAndSuggestions()
+    }
+
+    private fun handleBackspace() {
+        vibrateLight()
+        val ic = currentInputConnection ?: return
+        val auto = lastAuto
+        lastAuto = null
+        if (auto != null) {
+            val before = ic.getTextBeforeCursor(auto.fixed.length + 1, 0)?.toString() ?: ""
+            if (before == auto.fixed + " ") {
+                // undo the auto-correction: restore exactly what was typed and never "fix" it again
+                ic.deleteSurroundingText(auto.fixed.length + 1, 0)
+                ic.commitText(auto.original, 1)
+                engine.keepAsIs(auto.original)
+                updatePreviewAndSuggestions()
+                return
+            }
+        }
+        val selected = ic.getSelectedText(0)
+        if (!selected.isNullOrEmpty()) {
+            ic.commitText("", 1)
+        } else {
+            ic.deleteSurroundingText(1, 0)
+        }
+        updatePreviewAndSuggestions()
+    }
+
+    private fun handleDeleteWord() {
+        vibrateLight()
+        val ic = currentInputConnection ?: return
+        val before = ic.getTextBeforeCursor(60, 0)?.toString() ?: return
+        if (before.isEmpty()) return
+        val trimmed = before.trimEnd()
+        val lastSpace = trimmed.lastIndexOf(' ')
+        val deleteCount = if (lastSpace == -1) before.length else before.length - lastSpace - 1
+        ic.deleteSurroundingText(deleteCount.coerceAtLeast(1), 0)
+        updatePreviewAndSuggestions()
+    }
+
+    private fun handleEnter() {
+        vibrateLight()
+        sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER)
+        updatePreviewAndSuggestions()
+    }
+
+    private fun handleMoveCursor(direction: Int) {
+        val keyCode = if (direction > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
+        sendDownUpKeyEvents(keyCode)
+    }
+
+    /** Debounced: many quick keystrokes cause a single read-back + UI refresh instead of one each. */
+    private fun updatePreviewAndSuggestions() {
+        uiHandler.removeCallbacks(previewRunnable)
+        uiHandler.postDelayed(previewRunnable, 90L)
+    }
+
+    /** Run the pending refresh right now (used before translate / rewrite so the text is current). */
+    private fun flushPreview() {
+        uiHandler.removeCallbacks(previewRunnable)
+        refreshPreviewNow()
+    }
+
+    private fun refreshPreviewNow() {
+        val ic = currentInputConnection ?: return
+        val before = ic.getTextBeforeCursor(120, 0)?.toString() ?: ""
+        val line = before.substringAfterLast("\n")
+        if (previewTextState.value != line) previewTextState.value = line
+
+        val currentWord = before.substringAfterLast(" ").substringAfterLast("\n")
+        val prevWord = previousWordOf(before.dropLast(currentWord.length))
+        val list = engine.suggest(currentWord, prevWord, snippetsState.value)
+        suggestionMap.clear()
+        list.forEach { suggestionMap[it.text] = it }
+        val sugg = list.map { it.text }
+        val lastTok = before.trimEnd().substringAfterLast(' ').substringAfterLast('\n')
+        val emo = emojiData.suggestFor(currentWord, lastTok)
+        if (emojiSuggestionsState.value != emo) emojiSuggestionsState.value = emo
+        if (suggestionsState.value != sugg) suggestionsState.value = sugg
+    }
+
+    private fun triggerInlineTranslate() {
+        flushPreview()
+        val text = previewTextState.value.trim()
+        if (text.isEmpty() || isAiLoadingState.value) return
+        isAiLoadingState.value = true
+        serviceScope.launch {
+            val res = GeminiAiClient.translate(text, enToMmState.value, prefs.geminiApiKey)
+            isAiLoadingState.value = false
+            translatedPreviewState.value = res.getOrElse { it.message ?: "Error" }
+        }
+    }
+
+    private fun triggerAiRewrite(style: String) {
+        flushPreview()
+        val text = previewTextState.value.trim()
+        if (text.isEmpty() || isAiLoadingState.value) return
+        isAiLoadingState.value = true
+        serviceScope.launch {
+            val res = GeminiAiClient.rewrite(text, style, prefs.geminiApiKey)
+            isAiLoadingState.value = false
+            res.onSuccess { rewritten ->
+                applyReplacementText(rewritten)
+            }.onFailure { err ->
+                translatedPreviewState.value = err.message ?: "Error"
+            }
+        }
+    }
+
+    private fun applyReplacementText(newText: String) {
+        val ic = currentInputConnection ?: return
+        flushPreview()
+        val currentLine = previewTextState.value
+        if (currentLine.isNotEmpty()) {
+            ic.deleteSurroundingText(currentLine.length, 0)
+        }
+        ic.commitText(newText, 1)
+        translatedPreviewState.value = null
+        updatePreviewAndSuggestions()
+    }
+
+    /**
+     * The IME window itself is always full-width; the "floating" glass panel is only drawn inside it.
+     * So the window must be completely see-through (no background, no dim, no blur, no nav scrim),
+     * otherwise the empty strips around the panel show up as a grey frame.
+     */
+    private fun applyWindowBlur() = makeWindowTransparent()
+
+    private fun makeWindowTransparent() {
+        val win = window?.window ?: return
+        val st = settingsState.value
+        val density = resources.displayMetrics.density
+
+        // Real blur of whatever is behind the keyboard (Android 12+, needs cross-window blur support).
+        val blurPx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && st.blurRadius > 0) {
+            (st.blurRadius * 0.6f * density).toInt()
+        } else 0
+        val blurOn = blurPx > 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            (getSystemService(Context.WINDOW_SERVICE) as? WindowManager)?.isCrossWindowBlurEnabled == true
+
+        if (blurOn) {
+            // the blur follows the rounded corners of the window background
+            val corner = if (st.floatingMode) 28f * density else 0f
+            win.setBackgroundDrawable(GradientDrawable().apply {
+                setColor(Color.TRANSPARENT)
+                cornerRadius = corner
+            })
+        } else {
+            win.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+        }
+        win.clearFlags(
+            WindowManager.LayoutParams.FLAG_DIM_BEHIND or WindowManager.LayoutParams.FLAG_BLUR_BEHIND
+        )
+        win.setDimAmount(0f)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) win.setBackgroundBlurRadius(if (blurOn) blurPx else 0)
+        win.navigationBarColor = Color.TRANSPARENT
+        win.statusBarColor = Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            win.isNavigationBarContrastEnforced = false
+            win.isStatusBarContrastEnforced = false
+        }
+        if (!blurOn) win.decorView.background = null
+        win.decorView.elevation = 0f
+        // clear any background painted by the IME frame layouts around our view
+        // (never the decor view itself while blur is on: it carries the blur layer)
+        var v: android.view.ViewParent? = composeView?.parent
+        while (v is View) {
+            val cur: View = v
+            if (!(blurOn && cur === win.decorView)) {
+                cur.setBackgroundColor(Color.TRANSPARENT)
+            }
+            cur.elevation = 0f
+            v = cur.getParent()
+        }
+    }
+
+    /** Floating mode: only the glass panel (and drag handle) receives touches; the rest goes to the app. */
+    /** Games / landscape: never switch to Android's full-screen typing mode (it squashes the keyboard). */
+    override fun onEvaluateFullscreenMode(): Boolean = false
+
+    override fun onComputeInsets(outInsets: InputMethodService.Insets) {
+        super.onComputeInsets(outInsets)
+        val b = panelBounds ?: return
+        if (!settingsState.value.floatingMode || !isInputViewShown || b.isEmpty) return
+        outInsets.touchableInsets = InputMethodService.Insets.TOUCHABLE_INSETS_REGION
+        outInsets.touchableRegion.set(b)
+    }
+
+    private fun deliverVoiceText(text: String) {
+        pendingVoice = text
+    }
+
+    @Suppress("DEPRECATION")
+    private fun vibrateLight() {
+        val st = settingsState.value
+        if (st.soundEnabled) {
+            val audio = cachedAudio ?: (getSystemService(Context.AUDIO_SERVICE) as? AudioManager)?.also { cachedAudio = it }
+            audio?.playSoundEffect(AudioManager.FX_KEYPRESS_STANDARD, 0.6f)
+        }
+        if (!st.hapticEnabled) return
+        val vibrator = cachedVibrator ?: (getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator)?.also { cachedVibrator = it } ?: return
+        val ms = st.hapticMs.toLong()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            vibrator.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE))
+        } else {
+            vibrator.vibrate(ms)
+        }
+    }
+
+    companion object {
+        @Volatile
+        private var instance: PrismKeyService? = null
+
+        /** Called by VoiceInputActivity; the text is inserted as soon as the keyboard is shown again. */
+        fun deliverVoice(text: String) {
+            instance?.deliverVoiceText(text)
+        }
+    }
+}
