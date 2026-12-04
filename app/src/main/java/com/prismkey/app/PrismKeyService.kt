@@ -458,28 +458,28 @@ class PrismKeyService :
 
     private fun isMyMedial(c: Char) = c in '\u103B'..'\u103E'
 
-    // True while the signs right before the cursor were typed "visual order" (before their consonant):
-    // ေ and medials typed first, or any vowel sign typed with no consonant in front of it.
-    private var mmPrefix = false
+    // Signs typed in "visual order" that are still waiting for their consonant: ေ (always typed first, like
+    // Gboard) and the medials / vowels typed before a consonant. We remember EXACTLY what was committed for
+    // them instead of re-scanning the text, so the signs of the previous syllable (် ့ ု ...) are never
+    // dragged along when the next consonant arrives.
+    private var pendingPrefix: String = ""
+    private var mmPrefix: Boolean
+        get() = pendingPrefix.isNotEmpty()
+        set(v) { if (!v) pendingPrefix = "" }
 
-    private fun trailingSignRun(ic: InputConnection): Pair<String, Char?> {
-        val before = ic.getTextBeforeCursor(14, 0)?.toString() ?: return "" to null
-        var start = before.length
-        while (start > 0 && myRank(before[start - 1]) >= 0) start--
-        return before.substring(start) to before.getOrNull(start - 1)
-    }
-
-    /** consonant typed after a prefix run (ေ ြ ု ...) -> consonant goes first, the signs follow in Unicode order */
+    /** consonant typed while a prefix is waiting -> consonant first, then the waiting signs in Unicode order */
     private fun reorderPrefixRun(ic: InputConnection, key: String): Boolean {
-        if (!mmPrefix || key.length != 1 || !isMyConsonant(key[0])) return false
-        val (run, _) = trailingSignRun(ic)
-        if (run.isEmpty()) return false
-        val sorted = String(run.toCharArray().sortedBy { myRank(it) }.toCharArray())
+        val pend = pendingPrefix
+        if (pend.isEmpty() || key.length != 1 || !isMyConsonant(key[0])) return false
+        pendingPrefix = ""
+        // make sure the waiting signs really are what sits in front of the cursor
+        val before = ic.getTextBeforeCursor(pend.length, 0)?.toString() ?: return false
+        if (before != pend) return false
+        val sorted = String(pend.toCharArray().sortedBy { myRank(it) }.toCharArray())
         ic.beginBatchEdit()
-        ic.deleteSurroundingText(run.length, 0)
+        ic.deleteSurroundingText(pend.length, 0)
         ic.commitText(key + sorted, 1)
         ic.endBatchEdit()
-        mmPrefix = false
         return true
     }
 
@@ -507,6 +507,8 @@ class PrismKeyService :
         val before = ic.getTextBeforeCursor(12, 0)?.toString() ?: return
         var start = before.length
         while (start > 0 && myRank(before[start - 1]) >= 0) start--
+        // a consonant must stand in front of the run, otherwise it is not a finished syllable yet
+        if (start == 0 || !isMyConsonant(before[start - 1])) return
         val run = before.substring(start)
         if (run.length < 2) return
         val sorted = String(run.toCharArray().sortedBy { myRank(it) }.toCharArray())
@@ -521,20 +523,31 @@ class PrismKeyService :
     private fun handleKeyInput(key: String) {
         val ic = currentInputConnection ?: return
         lastAuto = null
-        val prevPrefix = mmPrefix
-        if (!reorderPrefixRun(ic, key)) ic.commitText(key, 1)
-        normalizeMyanmarTail(ic, key)
-        // is the sign run now in front of the cursor a "prefix" (typed before its consonant)?
         val k0 = key.singleOrNull()
-        mmPrefix = if (k0 != null && myRank(k0) >= 0) {
-            val (_, base) = trailingSignRun(ic)
+        val isSign = k0 != null && myRank(k0) >= 0
+        if (reorderPrefixRun(ic, key)) {
+            // consonant picked up the waiting ေ / medials: nothing else to do
+        } else if (isSign) {
+            val before = ic.getTextBeforeCursor(1, 0)?.toString() ?: ""
+            val prev = before.lastOrNull()
+            val hasBase = prev != null && (isMyConsonant(prev) || myRank(prev) >= 0)
+            ic.commitText(key, 1)
             when {
-                base == null || !isMyConsonant(base) -> true          // nothing to attach to: waiting for a consonant
-                k0 == '\u1031' -> true                                  // ေ is always typed first (visual order)
-                isMyMedial(k0) && prevPrefix -> true                  // ေ + ြ ... still waiting for the consonant
-                else -> false
+                // ေ is always typed first (visual order): it waits for the NEXT consonant
+                k0 == '\u1031' -> pendingPrefix = (if (pendingPrefix.isNotEmpty()) pendingPrefix else "") + key
+                // ေ + ြ ... : medials / vowels typed while a prefix is waiting join the prefix
+                pendingPrefix.isNotEmpty() -> pendingPrefix += key
+                // a sign with nothing to attach to: also waits for a consonant
+                !hasBase -> pendingPrefix = key
+                else -> {
+                    pendingPrefix = ""
+                    normalizeMyanmarTail(ic, key)
+                }
             }
-        } else false
+        } else {
+            ic.commitText(key, 1)
+            pendingPrefix = ""
+        }
         vibrateLight()
         if (translatedPreviewState.value != null) translatedPreviewState.value = null
 
@@ -614,7 +627,7 @@ class PrismKeyService :
     }
 
     private fun handleBackspace() {
-        mmPrefix = false
+        pendingPrefix = pendingPrefix.dropLast(1)
         vibrateLight()
         val ic = currentInputConnection ?: return
         val auto = lastAuto
