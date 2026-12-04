@@ -121,6 +121,67 @@ class PrismKeyService :
 
     private val clipListener = ClipboardManager.OnPrimaryClipChangedListener { onClipChanged() }
 
+    // --- screenshots: watch MediaStore so new screenshots land in the clipboard panel -----------
+    private val screenshotObserver = object : android.database.ContentObserver(Handler(Looper.getMainLooper())) {
+        override fun onChange(selfChange: Boolean) { loadRecentScreenshots(announce = true) }
+    }
+
+    private fun hasMediaPermission(): Boolean {
+        val perm = if (Build.VERSION.SDK_INT >= 33)
+            android.Manifest.permission.READ_MEDIA_IMAGES else android.Manifest.permission.READ_EXTERNAL_STORAGE
+        return checkSelfPermission(perm) == android.content.pm.PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun decodeThumb(uri: Uri): android.graphics.Bitmap? = try {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+        var sample = 1
+        val side = maxOf(bounds.outWidth, bounds.outHeight)
+        while (side / sample > 480) sample *= 2
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+    } catch (e: Exception) { null }
+
+    /** Newest screenshots (MediaStore) -> clipboard panel; the very newest one also pops up if it is fresh. */
+    private fun loadRecentScreenshots(announce: Boolean) {
+        if (!hasMediaPermission()) return
+        Thread {
+            val found = ArrayList<Triple<ClipImage, Long, Boolean>>()
+            try {
+                val base = android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                val proj = arrayOf(
+                    android.provider.MediaStore.Images.Media._ID,
+                    android.provider.MediaStore.Images.Media.MIME_TYPE,
+                    android.provider.MediaStore.Images.Media.DATE_ADDED
+                )
+                val sel = "(${android.provider.MediaStore.Images.Media.DISPLAY_NAME} LIKE ? OR " +
+                    "${android.provider.MediaStore.Images.Media.DATA} LIKE ?)"
+                val args = arrayOf("%screenshot%", "%/Screenshots/%")
+                contentResolver.query(base, proj, sel, args, "${android.provider.MediaStore.Images.Media.DATE_ADDED} DESC")?.use { c ->
+                    var n = 0
+                    while (c.moveToNext() && n < 8) {
+                        val uri = android.content.ContentUris.withAppendedId(base, c.getLong(0))
+                        val known = clipImagesState.value.any { it.uri == uri }
+                        if (!known) {
+                            val bmp = decodeThumb(uri)
+                            if (bmp != null) found.add(Triple(ClipImage(uri, c.getString(1) ?: "image/png", bmp), c.getLong(2), true))
+                        }
+                        n++
+                    }
+                }
+            } catch (e: Exception) { /* no access / provider hiccup: just skip */ }
+            if (found.isEmpty()) return@Thread
+            uiHandler.post {
+                val merged = (found.map { it.first } + clipImagesState.value)
+                    .distinctBy { it.uri }.take(12)
+                clipImagesState.value = merged
+                val newest = found.first()
+                val fresh = System.currentTimeMillis() / 1000 - newest.second < 20
+                if (announce && fresh) showClipPopup(ClipPopup(++clipSeq, null, newest.first))
+            }
+        }.start()
+    }
+
     private fun onClipChanged() {
         val clip = try { clipboardManager.primaryClip } catch (e: Exception) { null }
         if (clip == null || clip.itemCount == 0) return
@@ -216,6 +277,7 @@ class PrismKeyService :
     }
 
     private fun pickEmoji(e: String) {
+        mmPrefix = false
         vibrateLight()
         val ic = currentInputConnection ?: return
         lastAuto = null
@@ -234,6 +296,11 @@ class PrismKeyService :
         emojiData = EmojiData(this)
         clipboardManager = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboardManager.addPrimaryClipChangedListener(clipListener)
+        try {
+            contentResolver.registerContentObserver(
+                android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true, screenshotObserver
+            )
+        } catch (e: Exception) { }
         instance = this
         prefs.registerChangeListener(prefListener)
         refreshLocalData()
@@ -347,7 +414,9 @@ class PrismKeyService :
         if (lifecycleRegistry.currentState == Lifecycle.State.STARTED) {
             lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
         }
+        mmPrefix = false
         refreshLocalData()
+        loadRecentScreenshots(announce = false)
         applyWindowBlur()
         makeWindowTransparent()
         pendingVoice?.let { text ->
@@ -373,6 +442,7 @@ class PrismKeyService :
         uiHandler.removeCallbacks(previewRunnable)
         engine.flush()
         clipboardManager.removePrimaryClipChangedListener(clipListener)
+        try { contentResolver.unregisterContentObserver(screenshotObserver) } catch (e: Exception) { }
         prefs.unregisterChangeListener(prefListener)
         if (instance === this) instance = null
         serviceScope.cancel()
@@ -387,30 +457,29 @@ class PrismKeyService :
 
     private fun isMyMedial(c: Char) = c in '\u103B'..'\u103E'
 
-    /** Returns true when the key was handled by re-ordering around a trailing "ေ". */
-    private fun handleMyanmarOrder(ic: android.view.inputmethod.InputConnection, key: String): Boolean {
-        if (key.length != 1) return false
-        val k = key[0]
-        if (!isMyConsonant(k) && !isMyMedial(k)) return false
-        val before = ic.getTextBeforeCursor(2, 0)?.toString() ?: return false
-        if (before.isEmpty() || before.last() != '\u1031') return false
-        val prev = if (before.length >= 2) before[before.length - 2] else ' '
-        val attached = isMyConsonant(prev) || isMyMedial(prev) // the ေ already belongs to a consonant
-        return if (!attached && isMyConsonant(k)) {
-            // ေ was typed first -> put the consonant in front of it
-            ic.beginBatchEdit()
-            ic.deleteSurroundingText(1, 0)
-            ic.commitText(key + "\u1031", 1)
-            ic.endBatchEdit()
-            true
-        } else if (attached && isMyMedial(k)) {
-            // medial typed after ေ -> it belongs between consonant and ေ
-            ic.beginBatchEdit()
-            ic.deleteSurroundingText(1, 0)
-            ic.commitText(key + "\u1031", 1)
-            ic.endBatchEdit()
-            true
-        } else false
+    // True while the signs right before the cursor were typed "visual order" (before their consonant):
+    // ေ and medials typed first, or any vowel sign typed with no consonant in front of it.
+    private var mmPrefix = false
+
+    private fun trailingSignRun(ic: InputConnection): Pair<String, Char?> {
+        val before = ic.getTextBeforeCursor(14, 0)?.toString() ?: return "" to null
+        var start = before.length
+        while (start > 0 && myRank(before[start - 1]) >= 0) start--
+        return before.substring(start) to before.getOrNull(start - 1)
+    }
+
+    /** consonant typed after a prefix run (ေ ြ ု ...) -> consonant goes first, the signs follow in Unicode order */
+    private fun reorderPrefixRun(ic: InputConnection, key: String): Boolean {
+        if (!mmPrefix || key.length != 1 || !isMyConsonant(key[0])) return false
+        val (run, _) = trailingSignRun(ic)
+        if (run.isEmpty()) return false
+        val sorted = String(run.toCharArray().sortedBy { myRank(it) }.toCharArray())
+        ic.beginBatchEdit()
+        ic.deleteSurroundingText(run.length, 0)
+        ic.commitText(key + sorted, 1)
+        ic.endBatchEdit()
+        mmPrefix = false
+        return true
     }
 
     /** Canonical Unicode order inside one syllable: medials, ေ, upper vowels, lower vowels, ာ, ံ, ်, ့, း */
@@ -451,8 +520,20 @@ class PrismKeyService :
     private fun handleKeyInput(key: String) {
         val ic = currentInputConnection ?: return
         lastAuto = null
-        if (!handleMyanmarOrder(ic, key)) ic.commitText(key, 1)
+        val prevPrefix = mmPrefix
+        if (!reorderPrefixRun(ic, key)) ic.commitText(key, 1)
         normalizeMyanmarTail(ic, key)
+        // is the sign run now in front of the cursor a "prefix" (typed before its consonant)?
+        val k0 = key.singleOrNull()
+        mmPrefix = if (k0 != null && myRank(k0) >= 0) {
+            val (_, base) = trailingSignRun(ic)
+            when {
+                base == null || !isMyConsonant(base) -> true          // nothing to attach to: waiting for a consonant
+                k0 == '\u1031' -> true                                  // ေ is always typed first (visual order)
+                isMyMedial(k0) && prevPrefix -> true                  // ေ + ြ ... still waiting for the consonant
+                else -> false
+            }
+        } else false
         vibrateLight()
         if (translatedPreviewState.value != null) translatedPreviewState.value = null
 
@@ -477,6 +558,7 @@ class PrismKeyService :
     }
 
     private fun handleSpace() {
+        mmPrefix = false
         vibrateLight()
         val ic = currentInputConnection ?: return
         val before = ic.getTextBeforeCursor(60, 0)?.toString() ?: ""
@@ -531,6 +613,7 @@ class PrismKeyService :
     }
 
     private fun handleBackspace() {
+        mmPrefix = false
         vibrateLight()
         val ic = currentInputConnection ?: return
         val auto = lastAuto
@@ -556,6 +639,7 @@ class PrismKeyService :
     }
 
     private fun handleDeleteWord() {
+        mmPrefix = false
         vibrateLight()
         val ic = currentInputConnection ?: return
         val before = ic.getTextBeforeCursor(60, 0)?.toString() ?: return
@@ -568,12 +652,14 @@ class PrismKeyService :
     }
 
     private fun handleEnter() {
+        mmPrefix = false
         vibrateLight()
         sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER)
         updatePreviewAndSuggestions()
     }
 
     private fun handleMoveCursor(direction: Int) {
+        mmPrefix = false
         val keyCode = if (direction > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
         sendDownUpKeyEvents(keyCode)
     }

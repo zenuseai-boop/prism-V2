@@ -44,6 +44,14 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         val prefs = PrefsManager(this)
 
+        // one-time ask so the clipboard panel can list recent screenshots
+        val mediaPerm = if (android.os.Build.VERSION.SDK_INT >= 33)
+            android.Manifest.permission.READ_MEDIA_IMAGES else android.Manifest.permission.READ_EXTERNAL_STORAGE
+        if (checkSelfPermission(mediaPerm) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestPermission()) { }
+                .launch(mediaPerm)
+        }
+
         setContent {
             MaterialTheme(
                 colorScheme = darkColorScheme(

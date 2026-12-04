@@ -45,6 +45,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
@@ -322,20 +324,17 @@ fun PrismKeyUI(
                     }
                     lastShiftTap = now
                 }
-                // symbol pages: EN  SYMBOLS <-> SYMBOLS2 ; MM  MM_SYMBOLS -> SYMBOLS -> SYMBOLS2 -> MM_SYMBOLS
+                // symbol pages (both languages): SYMBOLS <-> SYMBOLS2
                 KeyboardPage.MM_SYMBOLS -> page = KeyboardPage.SYMBOLS
                 KeyboardPage.SYMBOLS -> page = KeyboardPage.SYMBOLS2
-                KeyboardPage.SYMBOLS2 ->
-                    page = if (lang == KeyboardLang.MM) KeyboardPage.MM_SYMBOLS else KeyboardPage.SYMBOLS
+                KeyboardPage.SYMBOLS2 -> page = KeyboardPage.SYMBOLS
             }
         }
     }
     val keysTogglePage = remember<() -> Unit> {
         {
-            page = if (page == KeyboardPage.LETTERS) {
-                // "?၁၂၃" opens its own separate Myanmar layout; English "123" opens the symbols page
-                if (lang == KeyboardLang.MM) KeyboardPage.MM_SYMBOLS else KeyboardPage.SYMBOLS
-            } else KeyboardPage.LETTERS
+            // Myanmar letters already carry the digits / extra letters, so "?၁၂၃" and "123" share the symbols pages
+            page = if (page == KeyboardPage.LETTERS) KeyboardPage.SYMBOLS else KeyboardPage.LETTERS
         }
     }
     val keysToggleEmoji = remember<() -> Unit> { { activePanel = OverlayPanel.EMOJI } }
@@ -363,7 +362,7 @@ fun PrismKeyUI(
         val gap = s.keyGapDp.dp
         val keyW = (keysW - gap * 9) / 10
         // never let the keyboard grow taller than ~half (landscape: ~60%) of the screen height
-        val rowsNow = if (lang == KeyboardLang.MM && page == KeyboardPage.LETTERS) 5 else 4
+        val rowsNow = 5   // fixed: the keyboard is always as tall as the 5-row Myanmar layout
         val overhead = 112.dp + (if (s.showShortcuts && !landscape) 40.dp else 0.dp)
         val budget = cfg.screenHeightDp.dp * (if (landscape) 0.62f else 0.52f)
         val keyHMax = ((budget - overhead - gap * (rowsNow - 1)) / rowsNow).coerceAtLeast(30.dp)
@@ -389,7 +388,7 @@ fun PrismKeyUI(
         val offsetX = freeHalf * posX
         val canDrag = freeHalf > 2.dp
         val narrow = keysW < 340.dp
-        val keyRows = if (lang == KeyboardLang.MM && page == KeyboardPage.LETTERS) 5 else 4
+        val keyRows = 5
         val drawerHeight = (keyH * keyRows + gap * (keyRows - 1)).coerceAtLeast(150.dp)
 
         Column(
@@ -412,6 +411,18 @@ fun PrismKeyUI(
                     },
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
+                // Copy popup: sits ABOVE the keyboard (not on top of the keys), part of the touchable panel area
+                AnimatedVisibility(
+                    visible = clipPopup != null,
+                    enter = fadeIn(tween(160)) + expandVertically(tween(200, easing = FastOutSlowInEasing)),
+                    exit = fadeOut(tween(120)) + shrinkVertically(tween(160, easing = FastOutSlowInEasing))
+                ) {
+                    Box(Modifier.padding(bottom = 8.dp)) {
+                        shownPopup?.let { pp ->
+                            ClipPopupCard(pp, pal, onPaste = onPasteClipPopup, onDismiss = onDismissClipPopup)
+                        }
+                    }
+                }
                 Box {
                 Column(
                     modifier = Modifier
@@ -644,10 +655,8 @@ fun PrismKeyUI(
                                 }
                                 repeat(3 - chips.size) { Spacer(modifier = Modifier.weight(1f)) }
                                 // two circles follow the word being typed (monkey -> 🐒), the last one opens the emoji box
-                                shownEmoji.forEach { e ->
-                                    EmojiCircle(e, pal) { onEmojiPick(e) }
-                                }
-                                EmojiCircle("😀", pal) { activePanel = OverlayPanel.EMOJI }
+                                EmojiPairPill(shownEmoji, pal) { onEmojiPick(it) }
+                                EmojiCircle("", pal, R.drawable.ic_emoji_box) { activePanel = OverlayPanel.EMOJI }
                             }
                         }
 
@@ -665,7 +674,7 @@ fun PrismKeyUI(
                                 val notes = Triple(painterResource(R.drawable.ic_quick_note), "Quick Notes", OverlayPanel.NOTES)
                                 val ai = Triple(rememberVectorPainter(Icons.Outlined.AutoFixHigh), "AI Rewrite", OverlayPanel.AI_REWRITE)
                                 val gif = Triple(rememberVectorPainter(Icons.Outlined.Gif), "GIF/Sticker search", OverlayPanel.STICKERS)
-                                val emo = Triple(rememberVectorPainter(Icons.Outlined.EmojiEmotions), "Emoji", OverlayPanel.EMOJI)
+                                val emo = Triple(painterResource(R.drawable.ic_emoji_box), "Emoji", OverlayPanel.EMOJI)
                                 val snip = Triple(rememberVectorPainter(Icons.Outlined.TextSnippet), "Snippets", OverlayPanel.SNIPPETS)
                                 // App-aware: chat apps -> GIF/Emoji first, mail/notes apps -> AI Rewrite/Snippets first
                                 val items = when (appContext) {
@@ -718,7 +727,7 @@ fun PrismKeyUI(
                             )
                         } else {
                             MainKeyboardKeys(
-                                style = style,
+                                baseStyle = style,
                                 keyW = keyW,
                                 lang = lang,
                                 page = page,
@@ -738,18 +747,6 @@ fun PrismKeyUI(
                         }
                     }
                 }
-                    androidx.compose.animation.AnimatedVisibility(
-                        visible = clipPopup != null,
-                        modifier = Modifier
-                            .align(Alignment.TopStart)
-                            .offset(x = 14.dp, y = 62.dp),
-                        enter = fadeIn(tween(170)) + scaleIn(tween(200), initialScale = 0.85f),
-                        exit = fadeOut(tween(120)) + scaleOut(tween(140), targetScale = 0.9f)
-                    ) {
-                        shownPopup?.let { pp ->
-                            ClipPopupCard(pp, pal, onPaste = onPasteClipPopup, onDismiss = onDismissClipPopup)
-                        }
-                    }
                 }
 
                 // ---------- 5. DRAG HANDLE ----------
@@ -1083,6 +1080,7 @@ private fun KeyRow(
     modifier: Modifier = Modifier,
     hints: List<String>? = null,
     mm: Boolean = false,
+    fill: Boolean = false,   // true: take the height the parent gives (animated rows)
     onKey: (String) -> Unit
 ) {
     Row(
@@ -1093,7 +1091,7 @@ private fun KeyRow(
             GlassKey(
                 modifier = Modifier
                     .weight(1f)
-                    .height(style.height),
+                    .then(if (fill) Modifier.fillMaxHeight() else Modifier.height(style.height)),
                 style = style,
                 onPress = { onKey(key) }
             ) { KeyLabel(if (mm) mmLabel(key) else key, style, hints?.getOrNull(i)) }
@@ -1131,9 +1129,44 @@ private val MM_SYM = listOf(
     listOf("၊", "။", "?", "!", ".", ",", ":")
 )
 
+/**
+ * Children: [extra Myanmar row, row1, row2, row3, row4]. Total height is constant; `morph` (0 = English,
+ * 1 = Myanmar letters) is read only while measuring, so animating it never recomposes the keys.
+ */
+@Composable
+private fun MorphRows(
+    morph: androidx.compose.runtime.State<Float>,
+    h5: Dp,
+    gap: Dp,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit
+) {
+    androidx.compose.ui.layout.Layout(content = content, modifier = modifier) { measurables, constraints ->
+        val t = morph.value
+        val g = gap.roundToPx()
+        val full = h5.roundToPx()
+        val h4 = (full * 5 + g) / 4f
+        val rowH = (h4 + (full - h4) * t).toInt()
+        val extraH = ((full + g) * t).toInt()
+        val totalH = full * 5 + g * 4
+        val w = constraints.maxWidth
+        val placeables = measurables.mapIndexed { idx, m ->
+            if (idx == 0) m.measure(androidx.compose.ui.unit.Constraints.fixed(w, extraH))
+            else m.measure(androidx.compose.ui.unit.Constraints.fixed(w, rowH))
+        }
+        layout(w, totalH) {
+            var y = 0
+            placeables.forEachIndexed { idx, pl ->
+                pl.place(0, y)
+                y += if (idx == 0) extraH else rowH + g
+            }
+        }
+    }
+}
+
 @Composable
 private fun MainKeyboardKeys(
-    style: KeyStyle,
+    style: KeyStyle,   // height = height of a key in the 5-row Myanmar layout
     keyW: Dp,
     lang: KeyboardLang,
     page: KeyboardPage,
@@ -1150,8 +1183,28 @@ private fun MainKeyboardKeys(
     onEnter: () -> Unit,
     onToggleLang: () -> Unit
 ) {
-    val pal = style.pal
     val isLetters = page == KeyboardPage.LETTERS
+    val mm4 = lang == KeyboardLang.MM && isLetters
+    // The keyboard keeps ONE fixed total height. English (4 rows) and Myanmar letters (5 rows) share it:
+    // the 5th row grows in while the other rows get shorter. The animated value is only read in the
+    // layout / draw phase (MorphRows), so the switch never recomposes the keys frame by frame.
+    val morph = animateFloatAsState(
+        targetValue = if (mm4) 1f else 0f,
+        animationSpec = tween(180, easing = FastOutSlowInEasing),
+        label = "langMorph"
+    )
+    // labels swap under a quick fade so the new layout does not "pop"
+    val labelAlpha = remember { androidx.compose.animation.core.Animatable(1f) }
+    var shownLang by remember { mutableStateOf(lang) }
+    LaunchedEffect(lang) {
+        if (shownLang != lang) {
+            shownLang = lang
+            labelAlpha.snapTo(0.3f)
+            labelAlpha.animateTo(1f, tween(190, easing = FastOutSlowInEasing))
+        }
+    }
+    val h5 = style.height
+    val pal = style.pal
     // dotted-circle labels for Myanmar combining signs (letters page + the ?၁၂၃ page)
     val mm = lang == KeyboardLang.MM && (isLetters || page == KeyboardPage.MM_SYMBOLS)
 
@@ -1187,17 +1240,22 @@ private fun MainKeyboardKeys(
     val lastKeys = rows[2]
     val sideWeight = if (lastKeys.size >= 8) 1f else 1.5f
 
-    val mm4 = lang == KeyboardLang.MM && isLetters
     // keep the row content while it animates out when switching back to English
     val extraRow = if (mm4 && isShifted) MM_TOP2 else MM_TOP1
 
-    Column {
-    AnimatedVisibility(
-        visible = mm4,
-        enter = expandVertically(tween(280, easing = FastOutSlowInEasing)) + fadeIn(tween(240)),
-        exit = shrinkVertically(tween(240, easing = FastOutSlowInEasing)) + fadeOut(tween(160))
+    MorphRows(
+        morph = morph,
+        h5 = h5,
+        gap = style.gap,
+        modifier = Modifier.graphicsLayer { alpha = labelAlpha.value }
     ) {
-        Column {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clipToBounds()
+            .graphicsLayer { alpha = morph.value }
+    ) {
+        Column(modifier = Modifier.wrapContentHeight(Alignment.Top, unbounded = true)) {
             KeyRow(
                 keys = extraRow,
                 style = style,
@@ -1208,12 +1266,12 @@ private fun MainKeyboardKeys(
             Spacer(Modifier.height(style.gap))
         }
     }
-    Column(verticalArrangement = Arrangement.spacedBy(style.gap)) {
         topRows.forEachIndexed { idx, r ->
             KeyRow(
                 keys = r,
                 style = style,
                 mm = mm,
+                fill = true,
                 hints = null,
                 modifier = Modifier.padding(
                     horizontal = if (idx == 1 && r.size == 9) (keyW + style.gap) / 2 else 0.dp
@@ -1233,7 +1291,7 @@ private fun MainKeyboardKeys(
             GlassKey(
                 modifier = Modifier
                     .weight(sideWeight)
-                    .height(style.height),
+                    .fillMaxHeight(),
                 style = style,
                 dark = true,
                 isForced = { shiftActive },
@@ -1260,11 +1318,7 @@ private fun MainKeyboardKeys(
                 } else {
                     Text(
                         text = when {
-                            lang == KeyboardLang.MM -> when (page) {
-                                KeyboardPage.MM_SYMBOLS -> "1/3"
-                                KeyboardPage.SYMBOLS -> "2/3"
-                                else -> "3/3"
-                            }
+                            lang == KeyboardLang.MM -> if (page == KeyboardPage.SYMBOLS) "1/2" else "2/2"
                             page == KeyboardPage.SYMBOLS -> "=\\<"
                             else -> "123"
                         },
@@ -1279,7 +1333,7 @@ private fun MainKeyboardKeys(
                 GlassKey(
                     modifier = Modifier
                         .weight(1f)
-                        .height(style.height),
+                        .fillMaxHeight(),
                     style = style,
                     onPress = { onKeyPress(key) }
                 ) { KeyLabel(if (mm) mmLabel(key) else key, style) }
@@ -1290,7 +1344,7 @@ private fun MainKeyboardKeys(
             GlassKey(
                 modifier = Modifier
                     .weight(sideWeight)
-                    .height(style.height),
+                    .fillMaxHeight(),
                 style = style,
                 dark = true,
                 isForced = { bsPressed },
@@ -1350,7 +1404,7 @@ private fun MainKeyboardKeys(
             GlassKey(
                 modifier = Modifier
                     .weight(1.5f)
-                    .height(style.height),
+                    .fillMaxHeight(),
                 style = style,
                 dark = true,
                 onPress = onTogglePage
@@ -1369,7 +1423,7 @@ private fun MainKeyboardKeys(
             GlassKey(
                 modifier = Modifier
                     .weight(1.5f)
-                    .height(style.height),
+                    .fillMaxHeight(),
                 style = style,
                 dark = true,
                 onPress = onToggleLang
@@ -1386,7 +1440,7 @@ private fun MainKeyboardKeys(
             GlassKey(
                 modifier = Modifier
                     .weight(6.6f)
-                    .height(style.height),
+                    .fillMaxHeight(),
                 style = style,
                 extraInput = Modifier.pointerInput(Unit) {
                     detectHorizontalDragGestures(
@@ -1432,7 +1486,7 @@ private fun MainKeyboardKeys(
             GlassKey(
                 modifier = Modifier
                     .weight(3.4f)
-                    .height(style.height),
+                    .fillMaxHeight(),
                 style = style,
                 dark = true,
                 onPress = onEnter
@@ -1446,7 +1500,6 @@ private fun MainKeyboardKeys(
                 )
             }
         }
-    }
     }
 }
 
@@ -1717,7 +1770,7 @@ private fun OverlayDrawer(
 // ---------------------------------------------------------------------------------------------
 
 @Composable
-private fun EmojiCircle(emoji: String, pal: GlassPalette, onClick: () -> Unit) {
+private fun EmojiCircle(emoji: String, pal: GlassPalette, iconRes: Int? = null, onClick: () -> Unit) {
     Box(
         modifier = Modifier
             .size(30.dp)
@@ -1734,7 +1787,51 @@ private fun EmojiCircle(emoji: String, pal: GlassPalette, onClick: () -> Unit) {
             ) { onClick() },
         contentAlignment = Alignment.Center
     ) {
-        Text(emoji, fontSize = 14.sp)
+        if (iconRes != null) {
+            Icon(
+                painter = painterResource(iconRes),
+                contentDescription = "Emoji",
+                tint = pal.text,
+                modifier = Modifier.size(18.dp)
+            )
+        } else {
+            Text(emoji, fontSize = 14.sp)
+        }
+    }
+}
+
+/** The two suggested emoji in ONE pill with a thin divider between them. */
+@Composable
+private fun EmojiPairPill(emojis: List<String>, pal: GlassPalette, onPick: (String) -> Unit) {
+    val shape = RoundedCornerShape(percent = 50)
+    Row(
+        modifier = Modifier
+            .height(30.dp)
+            .clip(shape)
+            .background(Brush.verticalGradient(listOf(pal.keyTop, pal.keyBottom)))
+            .border(0.8.dp, Brush.verticalGradient(listOf(pal.keyBorderTop, pal.keyBorderBottom)), shape),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        emojis.forEachIndexed { i, e ->
+            if (i > 0) {
+                Box(
+                    Modifier
+                        .width(0.8.dp)
+                        .height(16.dp)
+                        .background(pal.keyBorderBottom)
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .width(34.dp)
+                    .fillMaxHeight()
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) { onPick(e) },
+                contentAlignment = Alignment.Center
+            ) { Text(e, fontSize = 14.sp) }
+        }
     }
 }
 
@@ -1854,9 +1951,26 @@ private fun EmojiPanel(
         Spacer(Modifier.height(4.dp))
         LazyVerticalGrid(
             columns = GridCells.Fixed(8),
+            contentPadding = PaddingValues(bottom = 28.dp),
             modifier = Modifier
                 .fillMaxWidth()
                 .height(gridHeight)
+                // soft fade at the bottom instead of a hard cut
+                .graphicsLayer { compositingStrategy = androidx.compose.ui.graphics.CompositingStrategy.Offscreen }
+                .drawWithContent {
+                    drawContent()
+                    val fade = 34.dp.toPx().coerceAtMost(size.height)
+                    drawRect(
+                        brush = Brush.verticalGradient(
+                            colors = listOf(Color.Black, Color.Transparent),
+                            startY = size.height - fade,
+                            endY = size.height
+                        ),
+                        topLeft = Offset(0f, size.height - fade),
+                        size = Size(size.width, fade),
+                        blendMode = androidx.compose.ui.graphics.BlendMode.DstIn
+                    )
+                }
         ) {
             gridItems(data.categories[cat.coerceIn(0, data.categories.size - 1)].emojis) { e ->
                 Box(
@@ -1882,10 +1996,19 @@ private fun ClipPopupCard(popup: ClipPopup, pal: GlassPalette, onPaste: () -> Un
                 spotColor = Color.Black.copy(alpha = 0.40f)
             )
             .clip(shape)
-            .background(Brush.verticalGradient(listOf(pal.panelTop, pal.panelBottom)))
+            // frosted glass: translucent blue (the keyboard's window blur shows through) + light sheen on top
+            .background(Brush.verticalGradient(listOf(Color(0x884DA3FF), Color(0x8A1F5FE0))))
+            .drawBehind {
+                drawRect(
+                    Brush.verticalGradient(
+                        listOf(Color.White.copy(alpha = 0.30f), Color.Transparent),
+                        endY = size.height * 0.6f
+                    )
+                )
+            }
             .border(
                 1.dp,
-                Brush.verticalGradient(listOf(pal.panelBorderTop, pal.panelBorderBottom)),
+                Brush.verticalGradient(listOf(Color(0xB3FFFFFF), Color(0x40FFFFFF))),
                 shape
             )
             .clickable(
@@ -1910,24 +2033,24 @@ private fun ClipPopupCard(popup: ClipPopup, pal: GlassPalette, onPaste: () -> Un
             Icon(
                 painter = painterResource(R.drawable.ic_clipboard),
                 contentDescription = null,
-                tint = pal.text,
+                tint = Color.White,
                 modifier = Modifier.size(20.dp)
             )
         }
-        Column(modifier = Modifier.widthIn(max = 150.dp)) {
+        Column(modifier = Modifier.widthIn(max = 230.dp)) {
             Text(
                 text = if (img != null) "Photo copied" else (popup.text ?: ""),
-                color = pal.text,
+                color = Color.White,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Medium,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
-            Text("Tap to paste", color = pal.subText, fontSize = 10.sp)
+            Text("Tap to paste", color = Color(0xCCFFFFFF), fontSize = 10.sp)
         }
         Text(
             "✕",
-            color = pal.subText,
+            color = Color(0xCCFFFFFF),
             fontSize = 13.sp,
             modifier = Modifier
                 .clickable { onDismiss() }
