@@ -1,0 +1,61 @@
+name: Build PrismKey APK
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      # 1) Debug APK (slow on phone, but always works)
+      - name: Build Debug APK
+        run: gradle assembleDebug --stacktrace --no-daemon 2>&1 | tee build-debug.log; exit ${PIPESTATUS[0]}
+
+      - name: Upload Debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: PrismKey-APK-debug
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+      # 2) Release APK (R8 optimised = much smoother typing). Use this one on your phone.
+      - name: Build Release APK (fast)
+        run: gradle assembleRelease --stacktrace --no-daemon 2>&1 | tee build-release.log; exit ${PIPESTATUS[0]}
+
+      - name: Upload Release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: PrismKey-APK-release-FAST
+          path: app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+
+      # If anything fails, the real error text is saved here so it can be read directly.
+      - name: Upload build logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: |
+            build-debug.log
+            build-release.log
+          if-no-files-found: ignore
