@@ -10,6 +10,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -92,6 +93,9 @@ private fun SettingsScreen(
     onSelectKeyboard: () -> Unit
 ) {
     var apiKey by remember { mutableStateOf(prefs.geminiApiKey) }
+    var aiPreset by remember { mutableStateOf(prefs.aiPreset) }
+    var aiBaseUrl by remember { mutableStateOf(prefs.aiBaseUrl) }
+    var aiModel by remember { mutableStateOf(prefs.aiModel) }
     var kb by remember { mutableStateOf(prefs.loadKeyboardSettings()) }
     var snippets by remember { mutableStateOf(prefs.getSnippets()) }
     var newTrigger by remember { mutableStateOf("") }
@@ -329,17 +333,70 @@ private fun SettingsScreen(
 
         // ---------------- AI ----------------
         item {
-            SectionCard("AI Features (Gemini API Key)") {
+            SectionCard("AI Features (API)") {
                 Text(
-                    "Inline Live Translator နဲ့ AI Rewrite သုံးဖို့ Gemini API Key ထည့်ပါ။",
+                    "Inline Live Translator နဲ့ AI Rewrite သုံးဖို့ provider တစ်ခုရွေးပြီး API Key ထည့်ပါ။ OpenAI-compatible ဆိုရင် ဘယ် provider မဆို သုံးလို့ရပါတယ်။",
                     color = Color(0xFFA1A1AA),
                     fontSize = 12.sp
                 )
+                val presets = com.prismkey.app.engine.AiPresets.all
+                Text("Provider", color = Color(0xFFE4E4E7), fontSize = 15.sp)
+                Row(
+                    modifier = Modifier.horizontalScroll(androidx.compose.foundation.rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    presets.forEachIndexed { i, pr ->
+                        val on = i == aiPreset
+                        val shape = RoundedCornerShape(20.dp)
+                        Box(
+                            modifier = Modifier
+                                .clip(shape)
+                                .background(if (on) AccentBrush else GlassFill)
+                                .border(1.dp, if (on) Brush.verticalGradient(listOf(Color(0xCCFFFFFF), Color(0x55FFFFFF))) else GlassBorder, shape)
+                                .clickable {
+                                    aiPreset = i
+                                    if (pr.baseUrl.isNotEmpty()) {
+                                        aiBaseUrl = pr.baseUrl
+                                        aiModel = pr.model
+                                    }
+                                    savedBanner = false
+                                }
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                pr.name,
+                                color = if (on) Color(0xFF10182B) else Color.White,
+                                fontSize = 14.sp,
+                                fontWeight = if (on) FontWeight.Bold else FontWeight.Normal
+                            )
+                        }
+                    }
+                }
                 OutlinedTextField(
-                colors = glassFieldColors(),
+                    colors = glassFieldColors(),
+                    value = aiBaseUrl,
+                    onValueChange = { aiBaseUrl = it; aiPreset = presets.lastIndex; savedBanner = false },
+                    label = { Text("Base URL") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp)
+                )
+                OutlinedTextField(
+                    colors = glassFieldColors(),
+                    value = aiModel,
+                    onValueChange = { aiModel = it; savedBanner = false },
+                    label = { Text("Model") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp)
+                )
+                OutlinedTextField(
+                    colors = glassFieldColors(),
                     value = apiKey,
                     onValueChange = { apiKey = it; savedBanner = false },
-                    placeholder = { Text("AIzaSy...") },
+                    label = { Text("API Key") },
+                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp)
@@ -347,10 +404,13 @@ private fun SettingsScreen(
                 Button(
                     onClick = {
                         prefs.geminiApiKey = apiKey
+                        prefs.aiBaseUrl = aiBaseUrl
+                        prefs.aiModel = aiModel
+                        prefs.aiPreset = aiPreset
                         savedBanner = true
                     },
                     shape = RoundedCornerShape(12.dp)
-                ) { Text(if (savedBanner) "Saved ✓" else "Save API Key") }
+                ) { Text(if (savedBanner) "Saved ✓" else "Save") }
             }
         }
 

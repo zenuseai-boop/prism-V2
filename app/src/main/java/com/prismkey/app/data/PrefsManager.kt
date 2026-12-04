@@ -15,6 +15,19 @@ class PrefsManager(context: Context) {
         get() = prefs.getString("gemini_api_key", "") ?: ""
         set(value) = prefs.edit().putString("gemini_api_key", value.trim()).apply()
 
+    // AI provider (any OpenAI-compatible endpoint). The old Gemini key is reused as the API key.
+    var aiBaseUrl: String
+        get() = prefs.getString("ai_base_url", "https://openrouter.ai/api/v1") ?: ""
+        set(value) = prefs.edit().putString("ai_base_url", value.trim()).apply()
+
+    var aiModel: String
+        get() = prefs.getString("ai_model", "google/gemma-3-27b-it:free") ?: ""
+        set(value) = prefs.edit().putString("ai_model", value.trim()).apply()
+
+    var aiPreset: Int
+        get() = prefs.getInt("ai_preset", 0)
+        set(value) = prefs.edit().putInt("ai_preset", value).apply()
+
     var hapticEnabled: Boolean
         get() = prefs.getBoolean("haptic_enabled", true)
         set(value) = prefs.edit().putBoolean("haptic_enabled", value).apply()

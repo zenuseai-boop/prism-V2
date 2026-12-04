@@ -727,7 +727,7 @@ fun PrismKeyUI(
                             )
                         } else {
                             MainKeyboardKeys(
-                                baseStyle = style,
+                                style = style,
                                 keyW = keyW,
                                 lang = lang,
                                 page = page,

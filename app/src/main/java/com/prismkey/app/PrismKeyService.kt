@@ -46,7 +46,8 @@ import com.prismkey.app.data.PrefsManager
 import com.prismkey.app.data.QuickNote
 import com.prismkey.app.data.SnippetItem
 import com.prismkey.app.engine.AppContextMode
-import com.prismkey.app.engine.GeminiAiClient
+import com.prismkey.app.engine.AiClient
+import com.prismkey.app.engine.AiConfig
 import com.prismkey.app.engine.ClipImage
 import com.prismkey.app.engine.ClipPopup
 import com.prismkey.app.engine.EmojiData
@@ -700,7 +701,7 @@ class PrismKeyService :
         if (text.isEmpty() || isAiLoadingState.value) return
         isAiLoadingState.value = true
         serviceScope.launch {
-            val res = GeminiAiClient.translate(text, enToMmState.value, prefs.geminiApiKey)
+            val res = AiClient.translate(text, enToMmState.value, AiConfig(prefs.aiBaseUrl, prefs.aiModel, prefs.geminiApiKey))
             isAiLoadingState.value = false
             translatedPreviewState.value = res.getOrElse { it.message ?: "Error" }
         }
@@ -712,7 +713,7 @@ class PrismKeyService :
         if (text.isEmpty() || isAiLoadingState.value) return
         isAiLoadingState.value = true
         serviceScope.launch {
-            val res = GeminiAiClient.rewrite(text, style, prefs.geminiApiKey)
+            val res = AiClient.rewrite(text, style, AiConfig(prefs.aiBaseUrl, prefs.aiModel, prefs.geminiApiKey))
             isAiLoadingState.value = false
             res.onSuccess { rewritten ->
                 applyReplacementText(rewritten)
