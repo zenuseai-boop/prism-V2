@@ -738,7 +738,7 @@ fun PrismKeyUI(
                         }
                     }
                 }
-                    AnimatedVisibility(
+                    androidx.compose.animation.AnimatedVisibility(
                         visible = clipPopup != null,
                         modifier = Modifier
                             .align(Alignment.TopStart)
