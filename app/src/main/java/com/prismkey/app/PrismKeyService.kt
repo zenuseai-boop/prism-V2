@@ -1,5 +1,6 @@
 package com.prismkey.app
 
+import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
@@ -24,6 +25,7 @@ import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.widget.Toast
+import androidx.core.content.FileProvider
 import androidx.core.view.inputmethod.EditorInfoCompat
 import androidx.core.view.inputmethod.InputConnectionCompat
 import androidx.core.view.inputmethod.InputContentInfoCompat
@@ -53,6 +55,9 @@ import com.prismkey.app.engine.ClipPopup
 import com.prismkey.app.engine.EmojiData
 import com.prismkey.app.engine.KeyboardFeatures
 import com.prismkey.app.engine.Suggestion
+import com.prismkey.app.engine.VoiceEngine
+import com.prismkey.app.engine.VoiceUi
+import java.io.File
 import com.prismkey.app.engine.WordEngine
 import com.prismkey.app.ui.PrismKeyUI
 import kotlinx.coroutines.CoroutineScope
@@ -87,7 +92,16 @@ class PrismKeyService :
     private var lastClipPopup: ClipPopup? = null
     private var lastClipTime = 0L
     private var clipSeq = 0L
-    private val clipPopupHide = Runnable { clipPopupState.value = null }
+    private val clipPopupHide = Runnable { clipPopupState.value = null; applyWindowBlur() }
+
+    // --- voice (mic panel): dictation + voice-changer voice messages ---
+    private val voiceUiState = mutableStateOf(VoiceUi())
+    private val voiceResetKey = mutableStateOf(0)
+    private lateinit var voiceEngine: VoiceEngine
+    private var voicePanelOpen = false
+    private var awaitingMicPermission = false
+    /** top edge of the glass panel (window px): popups above it float over the app instead of pushing it */
+    private var keysTop = 0
 
     /** chip text -> how to apply it (how many chars to replace, whether to add a space) */
     private val suggestionMap = HashMap<String, Suggestion>()
@@ -239,6 +253,7 @@ class PrismKeyService :
         lastClipPopup = p
         lastClipTime = android.os.SystemClock.uptimeMillis()
         clipPopupState.value = p
+        applyWindowBlur()
         uiHandler.removeCallbacks(clipPopupHide)
         uiHandler.postDelayed(clipPopupHide, 20000L)
     }
@@ -247,6 +262,7 @@ class PrismKeyService :
         uiHandler.removeCallbacks(clipPopupHide)
         clipPopupState.value = null
         lastClipPopup = null
+        applyWindowBlur()
     }
 
     private fun pasteClipPopup() {
@@ -295,6 +311,18 @@ class PrismKeyService :
         prefs = PrefsManager(this)
         engine = WordEngine(this)
         emojiData = EmojiData(this)
+        voiceEngine = VoiceEngine(
+            ctx = this,
+            onState = { voiceUiState.value = it },
+            onPartial = { t -> currentInputConnection?.setComposingText(t, 1) },
+            onFinal = { t, mm ->
+                currentInputConnection?.commitText(if (mm) t else "$t ", 1)
+                updatePreviewAndSuggestions()
+            },
+            onFinishComposing = { currentInputConnection?.finishComposingText() },
+            onNeedPermission = { requestMicPermission() },
+            onMessageReady = { f, mime -> deliverVoiceMessage(f, mime) }
+        )
         clipboardManager = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboardManager.addPrimaryClipChangedListener(clipListener)
         try {
@@ -372,12 +400,25 @@ class PrismKeyService :
                         prefs.deleteQuickNote(id)
                         notesState.value = prefs.getQuickNotes()
                     },
-                    onVoice = { isMyanmar ->
-                        val intent = Intent(this@PrismKeyService, VoiceInputActivity::class.java).apply {
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            putExtra(VoiceInputActivity.EXTRA_LANG, if (isMyanmar) "my-MM" else "en-US")
+                    onVoice = { },
+                    voice = voiceUiState.value,
+                    voiceResetKey = voiceResetKey.value,
+                    onVoiceOpen = { isMyanmar ->
+                        voicePanelOpen = true
+                        voiceEngine.open(if (isMyanmar) "my-MM" else "en-US")
+                    },
+                    onVoiceClose = {
+                        voicePanelOpen = false
+                        voiceEngine.close()
+                    },
+                    onVoiceToggle = { voiceEngine.toggle() },
+                    onVoiceEffect = { voiceEngine.setEffect(it) },
+                    onVoiceSend = { voiceEngine.send() },
+                    onKeysTop = { t ->
+                        if (keysTop != t) {
+                            keysTop = t
+                            composeView?.post { composeView?.requestLayout() }
                         }
-                        startActivity(intent)
                     },
                     onPositionChange = { pos ->
                         prefs.saveKeyboardSettings(settingsState.value.copy(posX = pos))
@@ -416,6 +457,7 @@ class PrismKeyService :
             lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
         }
         mmPrefix = false
+        awaitingMicPermission = false
         refreshLocalData()
         loadRecentScreenshots(announce = false)
         applyWindowBlur()
@@ -434,6 +476,11 @@ class PrismKeyService :
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
         engine.flush()
+        if (!awaitingMicPermission && voicePanelOpen) {
+            voicePanelOpen = false
+            voiceEngine.close()
+            voiceResetKey.value = voiceResetKey.value + 1
+        }
         if (lifecycleRegistry.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
             lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
         }
@@ -442,6 +489,7 @@ class PrismKeyService :
     override fun onDestroy() {
         uiHandler.removeCallbacks(previewRunnable)
         engine.flush()
+        voiceEngine.close()
         clipboardManager.removePrimaryClipChangedListener(clipListener)
         try { contentResolver.unregisterContentObserver(screenshotObserver) } catch (e: Exception) { }
         prefs.unregisterChangeListener(prefListener)
@@ -764,7 +812,10 @@ class PrismKeyService :
         val blurPx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && st.blurRadius > 0) {
             (st.blurRadius * 0.6f * density).toInt()
         } else 0
+        // while a popup floats above the panel the window is taller than the panel: window blur would smear the
+        // empty strip around the popup, so it is paused until the popup is gone
         val blurOn = blurPx > 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            clipPopupState.value == null &&
             (getSystemService(Context.WINDOW_SERVICE) as? WindowManager)?.isCrossWindowBlurEnabled == true
 
         if (blurOn) {
@@ -810,9 +861,70 @@ class PrismKeyService :
     override fun onComputeInsets(outInsets: InputMethodService.Insets) {
         super.onComputeInsets(outInsets)
         val b = panelBounds ?: return
-        if (!settingsState.value.floatingMode || !isInputViewShown || b.isEmpty) return
+        if (!isInputViewShown || b.isEmpty) return
+        // only the glass panel resizes the app; popups above it (clipboard / emoji search) float over the chat box
+        val top = keysTop
+        if (top > 0 && top < b.bottom) {
+            outInsets.contentTopInsets = top
+            outInsets.visibleTopInsets = top
+        }
+        // everything we draw (panel + popups) must stay touchable
         outInsets.touchableInsets = InputMethodService.Insets.TOUCHABLE_INSETS_REGION
         outInsets.touchableRegion.set(b)
+    }
+
+    private fun requestMicPermission() {
+        awaitingMicPermission = true
+        val intent = Intent(this, VoiceInputActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        startActivity(intent)
+    }
+
+    private fun micPermissionResult(granted: Boolean) {
+        awaitingMicPermission = false
+        if (granted) {
+            if (voicePanelOpen) voiceEngine.retry()
+        } else {
+            Toast.makeText(this, "Microphone ခွင့်ပြုချက်မပေးထားပါ - Settings > Apps > PrismKey > Permissions", Toast.LENGTH_LONG).show()
+            voicePanelOpen = false
+            voiceEngine.close()
+            voiceResetKey.value = voiceResetKey.value + 1
+        }
+    }
+
+    /** Finished voice message: straight into the chat if the app accepts audio, otherwise through the share sheet. */
+    private fun deliverVoiceMessage(file: File, mime: String) {
+        val uri = try {
+            FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+        } catch (e: Exception) {
+            Toast.makeText(this, "Voice message ဖိုင်ဖွင့်မရပါ", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val ic = currentInputConnection
+        val ei = currentInputEditorInfo
+        if (ic != null && ei != null) {
+            val accepted = EditorInfoCompat.getContentMimeTypes(ei)
+            if (accepted.any { ClipDescription.compareMimeTypes(mime, it) }) {
+                val info = InputContentInfoCompat(uri, ClipDescription("voice", arrayOf(mime)), null)
+                val flags = if (Build.VERSION.SDK_INT >= 25) InputConnectionCompat.INPUT_CONTENT_GRANT_READ_URI_PERMISSION else 0
+                if (InputConnectionCompat.commitContent(ic, ei, info, flags, null)) return
+            }
+        }
+        try {
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = mime
+                putExtra(Intent.EXTRA_STREAM, uri)
+                clipData = ClipData.newRawUri("voice", uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val chooser = Intent.createChooser(send, "Voice message ပို့ရန်").apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(chooser)
+        } catch (e: Exception) {
+            Toast.makeText(this, "Voice message မပို့နိုင်ပါ", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun deliverVoiceText(text: String) {
@@ -843,6 +955,11 @@ class PrismKeyService :
         /** Called by VoiceInputActivity; the text is inserted as soon as the keyboard is shown again. */
         fun deliverVoice(text: String) {
             instance?.deliverVoiceText(text)
+        }
+
+        /** Called by VoiceInputActivity once the microphone permission dialog is answered. */
+        fun onMicPermission(granted: Boolean) {
+            instance?.micPermissionResult(granted)
         }
     }
 }

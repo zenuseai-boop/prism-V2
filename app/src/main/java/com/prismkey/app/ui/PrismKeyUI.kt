@@ -1,6 +1,16 @@
 package com.prismkey.app.ui
 
 import androidx.compose.animation.AnimatedVisibility
+import android.os.Build
+import androidx.compose.ui.draw.blur
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.material.icons.outlined.Mic
+import com.prismkey.app.engine.VoiceUi
+import kotlin.math.roundToInt
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -251,7 +261,15 @@ fun PrismKeyUI(
     onPasteClipPopup: () -> Unit = {},
     onDismissClipPopup: () -> Unit = {},
     onPasteImage: (ClipImage) -> Unit = {},
-    onEmojiPick: (String) -> Unit = {}
+    onEmojiPick: (String) -> Unit = {},
+    voice: VoiceUi = VoiceUi(),
+    voiceResetKey: Int = 0,
+    onVoiceOpen: (Boolean) -> Unit = {},
+    onVoiceClose: () -> Unit = {},
+    onVoiceToggle: () -> Unit = {},
+    onVoiceEffect: (String) -> Unit = {},
+    onVoiceSend: () -> Unit = {},
+    onKeysTop: (Int) -> Unit = {}
 ) {
     var lang by remember { mutableStateOf(KeyboardLang.EN) }
     var page by remember { mutableStateOf(KeyboardPage.LETTERS) }
@@ -265,6 +283,12 @@ fun PrismKeyUI(
     var shownPopup by remember { mutableStateOf<ClipPopup?>(null) }
     // emoji box = floating glass popup over the keyboard (no separate page)
     var emojiOpen by remember { mutableStateOf(false) }
+    // voice panel (mic icon): replaces the keys while open
+    var voiceOpen by remember { mutableStateOf(false) }
+    // where the keys/body sit inside the glass panel (px) - used to draw the blurred copy behind the emoji popup
+    var panelRoot by remember { mutableStateOf(Offset.Zero) }
+    var bodyOff by remember { mutableStateOf(IntOffset.Zero) }
+    var bodySize by remember { mutableStateOf(IntSize.Zero) }
     val recentEmoji = remember { mutableStateListOf<String>() }
     if (clipPopup != null) shownPopup = clipPopup
     var posX by remember(settings.posX) { mutableFloatStateOf(settings.posX) }
@@ -353,13 +377,26 @@ fun PrismKeyUI(
         {
             emojiOpen = !emojiOpen
             if (emojiOpen) {
+                voiceOpen = false
                 activePanel = OverlayPanel.NONE
             } else {
                 emojiSearch = null
             }
         }
     }
-    LaunchedEffect(activePanel) { if (activePanel != OverlayPanel.NONE) { emojiOpen = false; emojiSearch = null } }
+    LaunchedEffect(activePanel) { if (activePanel != OverlayPanel.NONE) { emojiOpen = false; emojiSearch = null; voiceOpen = false } }
+    LaunchedEffect(voiceOpen) {
+        if (voiceOpen) {
+            activePanel = OverlayPanel.NONE
+            emojiOpen = false
+            emojiSearch = null
+            onVoiceOpen(lang == KeyboardLang.MM)
+        } else {
+            onVoiceClose()
+        }
+    }
+    LaunchedEffect(voiceResetKey) { voiceOpen = false }
+    DisposableEffect(Unit) { onDispose { onVoiceClose() } }
     val pickEmojiAndRemember = remember<(String) -> Unit> {
         { e ->
             recentEmoji.remove(e)
@@ -420,6 +457,167 @@ fun PrismKeyUI(
         val narrow = keysW < 340.dp
         val keyRows = 5
         val drawerHeight = (keyH * keyRows + gap * (keyRows - 1)).coerceAtLeast(150.dp)
+        val bodyContent: @Composable (Modifier) -> Unit = { extra ->
+                    Column(
+                        modifier = extra
+                            .fillMaxWidth()
+                            .padding(horizontal = innerPadH)
+                            .padding(top = 8.dp, bottom = 10.dp)
+                    ) {
+                        // ---------- 2. SUGGESTION CHIPS + EMOJI ----------
+                        if (s.showSuggestions && !voiceOpen) {
+                            val defaults = if (lang == KeyboardLang.MM) listOf("မင်္ဂလာပါ", "ဟုတ်ကဲ့", "ကျေးဇူးပါ")
+                            else listOf("Hello!", "How are you?", "Perfect")
+                            val picked = suggestions.take(3)
+                            val chips = if (picked.isNotEmpty()) picked else defaults
+                            val emojiChips = emojiSuggestions.take(2)
+                            val shownEmoji = emojiChips + listOf("👍", "🥰").take(2 - emojiChips.size)
+
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                chips.forEach { chip ->
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(30.dp)
+                                            .clip(RoundedCornerShape(percent = 50))
+                                            .background(Brush.verticalGradient(listOf(pal.keyTop, pal.keyBottom)))
+                                            .border(
+                                                0.8.dp,
+                                                Brush.verticalGradient(listOf(pal.keyBorderTop, pal.keyBorderBottom)),
+                                                RoundedCornerShape(percent = 50)
+                                            )
+                                            .clickable(
+                                                interactionSource = remember { MutableInteractionSource() },
+                                                indication = null
+                                            ) {
+                                                if (chip in picked) onSuggestionPick(chip) else onPasteText("$chip ")
+                                            },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = chip,
+                                            color = pal.text,
+                                            fontSize = if (narrow) 11.sp else 12.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.padding(horizontal = 6.dp)
+                                        )
+                                    }
+                                }
+                                repeat(3 - chips.size) { Spacer(modifier = Modifier.weight(1f)) }
+                                // two circles follow the word being typed (monkey -> 🐒), the last one opens the emoji box
+                                EmojiPairPill(shownEmoji, pal) { pickEmojiAndRemember(it) }
+                                EmojiCircle("", pal, R.drawable.ic_emoji_box) { keysToggleEmoji() }
+                            }
+                        }
+
+                        // ---------- 3. SHORTCUT ROW ----------
+                        if (s.showShortcuts && !landscape && !voiceOpen) {
+                            val fs = if (narrow) 9.sp else 10.5.sp
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceEvenly,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                val clip = Triple(painterResource(R.drawable.ic_clipboard), "Clipboard history", OverlayPanel.CLIPBOARD)
+                                val notes = Triple(painterResource(R.drawable.ic_quick_note), "Quick Notes", OverlayPanel.NOTES)
+                                val ai = Triple(rememberVectorPainter(Icons.Outlined.AutoFixHigh), "AI Rewrite", OverlayPanel.AI_REWRITE)
+                                val gif = Triple(rememberVectorPainter(Icons.Outlined.Gif), "GIF/Sticker search", OverlayPanel.STICKERS)
+                                val emo = Triple(painterResource(R.drawable.ic_emoji_box), "Emoji", OverlayPanel.EMOJI)
+                                val snip = Triple(rememberVectorPainter(Icons.Outlined.TextSnippet), "Snippets", OverlayPanel.SNIPPETS)
+                                // App-aware: chat apps -> GIF/Emoji first, mail/notes apps -> AI Rewrite/Snippets first
+                                val items = when (appContext) {
+                                    AppContextMode.CHAT -> listOf(gif, emo, clip, notes)
+                                    AppContextMode.PRODUCTIVITY -> listOf(ai, snip, clip, notes)
+                                    AppContextMode.GENERAL -> listOf(clip, notes, ai, gif)
+                                }
+                                items.forEach { (icon, label, target) ->
+                                    ShortcutItem(icon, label, pal, fs, if (target == OverlayPanel.EMOJI) emojiOpen else activePanel == target) {
+                                        if (target == OverlayPanel.EMOJI) keysToggleEmoji()
+                                        else activePanel = togglePanel(activePanel, target)
+                                    }
+                                }
+                            }
+                        }
+
+                        // ---------- 4. OVERLAY OR KEYS ----------
+                        if (voiceOpen) {
+                            VoicePanel(
+                                height = drawerHeight + 78.dp,
+                                voice = voice,
+                                text = pal.text,
+                                sub = pal.subText,
+                                accent = pal.accent,
+                                onAbc = { voiceOpen = false },
+                                onToggle = onVoiceToggle,
+                                onEffect = onVoiceEffect,
+                                onSend = onVoiceSend
+                            )
+                        } else if (activePanel != OverlayPanel.NONE) {
+                            OverlayDrawer(
+                                height = drawerHeight,
+                                pal = pal,
+                                panel = activePanel,
+                                clipboardHistory = clipboardHistory,
+                                quickNotes = quickNotes,
+                                snippets = snippets,
+                                previewText = previewText,
+                                onClose = { activePanel = OverlayPanel.NONE },
+                                onSwitch = { activePanel = it },
+                                onPaste = {
+                                    onPasteText(it)
+                                    activePanel = OverlayPanel.NONE
+                                },
+                                onClearClipboard = onClearClipboard,
+                                onAddNote = onAddQuickNote,
+                                onDeleteNote = onDeleteQuickNote,
+                                onAiRewrite = { styleName ->
+                                    onAiRewrite(styleName)
+                                    activePanel = OverlayPanel.NONE
+                                },
+                                clipImages = clipImages,
+                                onPasteImage = {
+                                    onPasteImage(it)
+                                    activePanel = OverlayPanel.NONE
+                                },
+                                emojiData = emojiData,
+                                onEmojiPick = onEmojiPick,
+                                onEmojiSearch = {
+                                    emojiSearch = ""
+                                    activePanel = OverlayPanel.NONE
+                                }
+                            )
+                        } else {
+                            MainKeyboardKeys(
+                                style = style,
+                                keyW = keyW,
+                                lang = lang,
+                                page = page,
+                                isShifted = isShifted,
+                                shiftMode = shiftMode,
+                                onKeyPress = keysKeyPress,
+                                onToggleShift = keysToggleShift,
+                                onBackspace = uiBackspace,
+                                onDeleteWord = uiDeleteWord,
+                                onTogglePage = keysTogglePage,
+                                onToggleEmoji = keysToggleEmoji,
+                                onSpace = uiSpace,
+                                onMoveCursor = stableMove,
+                                onEnter = uiEnter,
+                                onToggleLang = keysToggleLang
+                            )
+                        }
+                    }
+        }
 
         Column(
             modifier = Modifier
@@ -441,19 +639,17 @@ fun PrismKeyUI(
                     },
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                // Copy popup: floating glass pill ABOVE the keyboard, left aligned
+                // Copy popup: small floating glass card over the chat box (the window insets ignore it, so the app never moves)
                 AnimatedVisibility(
                     visible = clipPopup != null,
-                    enter = fadeIn(tween(200)) +
-                        scaleIn(tween(300, easing = FastOutSlowInEasing), initialScale = 0.86f, transformOrigin = TransformOrigin(0.1f, 1f)) +
-                        expandVertically(tween(260, easing = FastOutSlowInEasing)),
-                    exit = fadeOut(tween(140)) +
-                        scaleOut(tween(200, easing = FastOutSlowInEasing), targetScale = 0.9f, transformOrigin = TransformOrigin(0.1f, 1f)) +
-                        shrinkVertically(tween(200, easing = FastOutSlowInEasing))
+                    enter = fadeIn(tween(180)) +
+                        scaleIn(tween(280, easing = FastOutSlowInEasing), initialScale = 0.86f, transformOrigin = TransformOrigin(0.1f, 1f)),
+                    exit = fadeOut(tween(120)) +
+                        scaleOut(tween(180, easing = FastOutSlowInEasing), targetScale = 0.9f, transformOrigin = TransformOrigin(0.1f, 1f))
                 ) {
-                    Box(Modifier.width(panelW).padding(bottom = 8.dp), contentAlignment = Alignment.CenterStart) {
+                    Box(Modifier.width(panelW).padding(start = 8.dp, bottom = 6.dp), contentAlignment = Alignment.CenterStart) {
                         shownPopup?.let { pp ->
-                            ClipPopupCard(pp, pal, maxCardW = panelW * 0.56f, onPaste = onPasteClipPopup, onDismiss = onDismissClipPopup)
+                            ClipPopupCard(pp, pal, maxCardW = panelW * 0.46f, onPaste = onPasteClipPopup, onDismiss = onDismissClipPopup)
                         }
                     }
                 }
@@ -473,10 +669,11 @@ fun PrismKeyUI(
                         onClose = { emojiSearch = null }
                     )
                 }
-                Box {
+                Box(Modifier.onGloballyPositioned { c -> onKeysTop(c.boundsInWindow().top.toInt()) }) {
                 Column(
                     modifier = Modifier
                         .width(panelW)
+                        .onGloballyPositioned { c -> panelRoot = c.positionInRoot() }
                         .then(
                             if (floating) Modifier.shadow(
                                 18.dp, panelShape, clip = false,
@@ -625,8 +822,8 @@ fun PrismKeyUI(
                         }
 
                         TopIcon(rememberVectorPainter(Icons.Outlined.AutoAwesome), "Translate", pal.text) { onTranslateTrigger() }
-                        TopIcon(painterResource(R.drawable.ic_audio), "Voice", pal.text) {
-                            onVoice(lang == KeyboardLang.MM)
+                        TopIcon(painterResource(R.drawable.ic_audio), "Voice", if (voiceOpen) pal.accent else pal.text) {
+                            voiceOpen = !voiceOpen
                         }
                         TopIcon(painterResource(R.drawable.ic_setting), "Settings", pal.text) { onOpenSettings() }
                     }
@@ -638,153 +835,14 @@ fun PrismKeyUI(
                             .background(pal.divider)
                     )
 
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = innerPadH)
-                            .padding(top = 8.dp, bottom = 10.dp)
-                    ) {
-                        // ---------- 2. SUGGESTION CHIPS + EMOJI ----------
-                        if (s.showSuggestions) {
-                            val defaults = if (lang == KeyboardLang.MM) listOf("မင်္ဂလာပါ", "ဟုတ်ကဲ့", "ကျေးဇူးပါ")
-                            else listOf("Hello!", "How are you?", "Perfect")
-                            val picked = suggestions.take(3)
-                            val chips = if (picked.isNotEmpty()) picked else defaults
-                            val emojiChips = emojiSuggestions.take(2)
-                            val shownEmoji = emojiChips + listOf("👍", "🥰").take(2 - emojiChips.size)
-
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(bottom = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                chips.forEach { chip ->
-                                    Box(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .height(30.dp)
-                                            .clip(RoundedCornerShape(percent = 50))
-                                            .background(Brush.verticalGradient(listOf(pal.keyTop, pal.keyBottom)))
-                                            .border(
-                                                0.8.dp,
-                                                Brush.verticalGradient(listOf(pal.keyBorderTop, pal.keyBorderBottom)),
-                                                RoundedCornerShape(percent = 50)
-                                            )
-                                            .clickable(
-                                                interactionSource = remember { MutableInteractionSource() },
-                                                indication = null
-                                            ) {
-                                                if (chip in picked) onSuggestionPick(chip) else onPasteText("$chip ")
-                                            },
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            text = chip,
-                                            color = pal.text,
-                                            fontSize = if (narrow) 11.sp else 12.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.padding(horizontal = 6.dp)
-                                        )
-                                    }
-                                }
-                                repeat(3 - chips.size) { Spacer(modifier = Modifier.weight(1f)) }
-                                // two circles follow the word being typed (monkey -> 🐒), the last one opens the emoji box
-                                EmojiPairPill(shownEmoji, pal) { pickEmojiAndRemember(it) }
-                                EmojiCircle("", pal, R.drawable.ic_emoji_box) { keysToggleEmoji() }
-                            }
+                    bodyContent(
+                        Modifier.onGloballyPositioned { c ->
+                            val p = c.positionInRoot()
+                            val off = IntOffset((p.x - panelRoot.x).roundToInt(), (p.y - panelRoot.y).roundToInt())
+                            if (off != bodyOff) bodyOff = off
+                            if (c.size != bodySize) bodySize = c.size
                         }
-
-                        // ---------- 3. SHORTCUT ROW ----------
-                        if (s.showShortcuts && !landscape) {
-                            val fs = if (narrow) 9.sp else 10.5.sp
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(bottom = 8.dp),
-                                horizontalArrangement = Arrangement.SpaceEvenly,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                val clip = Triple(painterResource(R.drawable.ic_clipboard), "Clipboard history", OverlayPanel.CLIPBOARD)
-                                val notes = Triple(painterResource(R.drawable.ic_quick_note), "Quick Notes", OverlayPanel.NOTES)
-                                val ai = Triple(rememberVectorPainter(Icons.Outlined.AutoFixHigh), "AI Rewrite", OverlayPanel.AI_REWRITE)
-                                val gif = Triple(rememberVectorPainter(Icons.Outlined.Gif), "GIF/Sticker search", OverlayPanel.STICKERS)
-                                val emo = Triple(painterResource(R.drawable.ic_emoji_box), "Emoji", OverlayPanel.EMOJI)
-                                val snip = Triple(rememberVectorPainter(Icons.Outlined.TextSnippet), "Snippets", OverlayPanel.SNIPPETS)
-                                // App-aware: chat apps -> GIF/Emoji first, mail/notes apps -> AI Rewrite/Snippets first
-                                val items = when (appContext) {
-                                    AppContextMode.CHAT -> listOf(gif, emo, clip, notes)
-                                    AppContextMode.PRODUCTIVITY -> listOf(ai, snip, clip, notes)
-                                    AppContextMode.GENERAL -> listOf(clip, notes, ai, gif)
-                                }
-                                items.forEach { (icon, label, target) ->
-                                    ShortcutItem(icon, label, pal, fs, if (target == OverlayPanel.EMOJI) emojiOpen else activePanel == target) {
-                                        if (target == OverlayPanel.EMOJI) keysToggleEmoji()
-                                        else activePanel = togglePanel(activePanel, target)
-                                    }
-                                }
-                            }
-                        }
-
-                        // ---------- 4. OVERLAY OR KEYS ----------
-                        if (activePanel != OverlayPanel.NONE) {
-                            OverlayDrawer(
-                                height = drawerHeight,
-                                pal = pal,
-                                panel = activePanel,
-                                clipboardHistory = clipboardHistory,
-                                quickNotes = quickNotes,
-                                snippets = snippets,
-                                previewText = previewText,
-                                onClose = { activePanel = OverlayPanel.NONE },
-                                onSwitch = { activePanel = it },
-                                onPaste = {
-                                    onPasteText(it)
-                                    activePanel = OverlayPanel.NONE
-                                },
-                                onClearClipboard = onClearClipboard,
-                                onAddNote = onAddQuickNote,
-                                onDeleteNote = onDeleteQuickNote,
-                                onAiRewrite = { styleName ->
-                                    onAiRewrite(styleName)
-                                    activePanel = OverlayPanel.NONE
-                                },
-                                clipImages = clipImages,
-                                onPasteImage = {
-                                    onPasteImage(it)
-                                    activePanel = OverlayPanel.NONE
-                                },
-                                emojiData = emojiData,
-                                onEmojiPick = onEmojiPick,
-                                onEmojiSearch = {
-                                    emojiSearch = ""
-                                    activePanel = OverlayPanel.NONE
-                                }
-                            )
-                        } else {
-                            MainKeyboardKeys(
-                                style = style,
-                                keyW = keyW,
-                                lang = lang,
-                                page = page,
-                                isShifted = isShifted,
-                                shiftMode = shiftMode,
-                                onKeyPress = keysKeyPress,
-                                onToggleShift = keysToggleShift,
-                                onBackspace = uiBackspace,
-                                onDeleteWord = uiDeleteWord,
-                                onTogglePage = keysTogglePage,
-                                onToggleEmoji = keysToggleEmoji,
-                                onSpace = uiSpace,
-                                onMoveCursor = stableMove,
-                                onEnter = uiEnter,
-                                onToggleLang = keysToggleLang
-                            )
-                        }
-                    }
+                    )
                 }
                     // ---------- EMOJI POPUP (floating glass, revealed over the keys) ----------
                     Box(Modifier.matchParentSize()) {
@@ -800,13 +858,33 @@ fun PrismKeyUI(
                             exit = fadeOut(tween(140)) +
                                 scaleOut(tween(220, easing = FastOutSlowInEasing), targetScale = 0.86f, transformOrigin = TransformOrigin(0.92f, 0f))
                         ) {
+                            // real glass blur: a blurred copy of the keys is drawn behind the popup (Android 12+)
+                            val popupBackdrop: (@Composable () -> Unit)? =
+                                if (Build.VERSION.SDK_INT >= 31 && bodySize.width > 0) {
+                                    {
+                                        val dns = LocalDensity.current
+                                        val bw = with(dns) { bodySize.width.toDp() }
+                                        val bh = with(dns) { bodySize.height.toDp() }
+                                        val popLeft = ((panelW * 0.42f).value * density).roundToInt()
+                                        val popTop = (58f * density).roundToInt()
+                                        Box(
+                                            Modifier
+                                                .wrapContentSize(Alignment.TopStart, unbounded = true)
+                                                .offset { IntOffset(bodyOff.x - popLeft, bodyOff.y - popTop) }
+                                                .blur(14.dp)
+                                        ) {
+                                            bodyContent(Modifier.requiredSize(bw, bh))
+                                        }
+                                    }
+                                } else null
                             EmojiGlassPopup(
                                 data = emojiData,
                                 pal = pal,
                                 recents = recentEmoji,
                                 onPick = pickEmojiAndRemember,
                                 onSearch = { emojiSearch = "" },
-                                onClose = { emojiOpen = false; emojiSearch = null }
+                                onClose = { emojiOpen = false; emojiSearch = null },
+                                backdrop = popupBackdrop
                             )
                         }
                     }
@@ -2087,36 +2165,38 @@ private fun EmojiPanel(
     }
 }
 
-/** Floating glass pill above the keyboard: the thing that was just copied. Tap = paste, x = dismiss. */
+/** Small floating glass card over the chat box: the thing that was just copied. Tap = paste, x = dismiss. */
 @Composable
 private fun ClipPopupCard(popup: ClipPopup, pal: GlassPalette, maxCardW: Dp, onPaste: () -> Unit, onDismiss: () -> Unit) {
-    val shape = RoundedCornerShape(26.dp)
+    val shape = RoundedCornerShape(20.dp)
     Row(
         modifier = Modifier
             .widthIn(max = maxCardW)
             .shadow(
-                14.dp, shape, clip = false,
-                ambientColor = Color.Black.copy(alpha = 0.30f),
-                spotColor = Color.Black.copy(alpha = 0.40f)
+                12.dp, shape, clip = false,
+                ambientColor = Color.Black.copy(alpha = 0.28f),
+                spotColor = Color.Black.copy(alpha = 0.38f)
             )
             .clip(shape)
-            // same smoky glass as the keyboard panel, a little darker so the text reads on any chat background
-            .background(Brush.verticalGradient(listOf(pal.panelTop.copy(alpha = 0.80f), pal.panelBottom.copy(alpha = 0.88f))))
+            // frosted smoky glass: translucent so the chat shows through softly
+            .background(Brush.verticalGradient(listOf(Color(0xFF4A423B).copy(alpha = 0.66f), Color(0xFF241F1B).copy(alpha = 0.76f))))
             .drawBehind {
-                drawRect(Color.Black.copy(alpha = 0.14f))
                 drawRect(
-                    Brush.verticalGradient(
-                        listOf(Color.White.copy(alpha = 0.20f), Color.Transparent),
-                        endY = size.height * 0.55f
+                    Brush.linearGradient(
+                        0f to Color.White.copy(alpha = 0.20f),
+                        0.5f to Color.Transparent,
+                        1f to Color.White.copy(alpha = 0.06f),
+                        start = Offset.Zero,
+                        end = Offset(size.width, size.height)
                     )
                 )
             }
             .border(
-                1.2.dp,
+                1.1.dp,
                 Brush.linearGradient(
-                    0f to pal.panelBorderTop,
-                    0.5f to pal.panelBorderBottom.copy(alpha = pal.panelBorderBottom.alpha * 0.8f),
-                    1f to pal.panelBorderTop.copy(alpha = pal.panelBorderTop.alpha * 0.75f)
+                    0f to Color.White.copy(alpha = 0.55f),
+                    0.5f to Color.White.copy(alpha = 0.16f),
+                    1f to Color.White.copy(alpha = 0.38f)
                 ),
                 shape
             )
@@ -2124,9 +2204,9 @@ private fun ClipPopupCard(popup: ClipPopup, pal: GlassPalette, maxCardW: Dp, onP
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null
             ) { onPaste() }
-            .padding(start = 14.dp, top = 10.dp, bottom = 10.dp, end = 10.dp),
+            .padding(start = 10.dp, top = 7.dp, bottom = 7.dp, end = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp)
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         val img = popup.image
         if (img != null) {
@@ -2135,22 +2215,22 @@ private fun ClipPopupCard(popup: ClipPopup, pal: GlassPalette, maxCardW: Dp, onP
                 contentDescription = "Copied image",
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
-                    .size(46.dp)
-                    .clip(RoundedCornerShape(12.dp))
+                    .size(34.dp)
+                    .clip(RoundedCornerShape(9.dp))
             )
         } else {
             Icon(
                 painter = painterResource(R.drawable.ic_clipboard),
                 contentDescription = null,
                 tint = Color.White,
-                modifier = Modifier.size(28.dp)
+                modifier = Modifier.size(20.dp)
             )
         }
         Text(
             text = if (img != null) "Photo copied" else (popup.text ?: ""),
             color = Color.White,
-            fontSize = 15.sp,
-            lineHeight = 19.sp,
+            fontSize = 12.sp,
+            lineHeight = 15.sp,
             fontWeight = FontWeight.Medium,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
@@ -2158,9 +2238,9 @@ private fun ClipPopupCard(popup: ClipPopup, pal: GlassPalette, maxCardW: Dp, onP
         )
         Box(
             modifier = Modifier
-                .size(34.dp)
+                .size(22.dp)
                 .clip(CircleShape)
-                .background(Color.Black.copy(alpha = 0.55f))
+                .background(Color.Black.copy(alpha = 0.50f))
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null
@@ -2171,21 +2251,24 @@ private fun ClipPopupCard(popup: ClipPopup, pal: GlassPalette, maxCardW: Dp, onP
                 imageVector = Icons.Outlined.Close,
                 contentDescription = "Dismiss",
                 tint = Color.White,
-                modifier = Modifier.size(18.dp)
+                modifier = Modifier.size(13.dp)
             )
         }
     }
 }
 
 /** Dark smoky glass used by both emoji popups. */
-private fun Modifier.emojiGlass(shape: RoundedCornerShape, pal: GlassPalette): Modifier = this
+private fun Modifier.emojiGlass(shape: RoundedCornerShape, pal: GlassPalette, solidBase: Boolean = false): Modifier = this
     .shadow(
         18.dp, shape, clip = false,
         ambientColor = Color.Black.copy(alpha = 0.35f),
         spotColor = Color.Black.copy(alpha = 0.45f)
     )
     .clip(shape)
-    .background(Brush.verticalGradient(listOf(Color(0xFF2B2622).copy(alpha = 0.78f), Color(0xFF1B1815).copy(alpha = 0.86f))))
+    .background(
+        if (solidBase) Brush.verticalGradient(listOf(pal.panelTop.copy(alpha = 1f), pal.panelBottom.copy(alpha = 1f)))
+        else Brush.verticalGradient(listOf(Color(0xFF2B2622).copy(alpha = 0.78f), Color(0xFF1B1815).copy(alpha = 0.86f)))
+    )
     .drawBehind {
         drawRect(
             Brush.linearGradient(
@@ -2212,7 +2295,7 @@ private fun SearchPill(modifier: Modifier, label: String, dim: Boolean, onClick:
     val shape = RoundedCornerShape(percent = 50)
     Row(
         modifier = modifier
-            .height(40.dp)
+            .height(30.dp)
             .clip(shape)
             .background(Color.White.copy(alpha = 0.20f))
             .border(0.8.dp, Color.White.copy(alpha = 0.28f), shape)
@@ -2222,20 +2305,20 @@ private fun SearchPill(modifier: Modifier, label: String, dim: Boolean, onClick:
                     indication = null
                 ) { onClick() } else Modifier
             )
-            .padding(horizontal = 12.dp),
+            .padding(horizontal = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
+        horizontalArrangement = Arrangement.spacedBy(5.dp)
     ) {
         Icon(
             imageVector = Icons.Outlined.Search,
             contentDescription = null,
             tint = Color.White.copy(alpha = 0.85f),
-            modifier = Modifier.size(20.dp)
+            modifier = Modifier.size(14.dp)
         )
         Text(
             text = label,
             color = Color.White.copy(alpha = if (dim) 0.62f else 1f),
-            fontSize = 15.sp,
+            fontSize = 12.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
             softWrap = false,
@@ -2248,9 +2331,9 @@ private fun SearchPill(modifier: Modifier, label: String, dim: Boolean, onClick:
 private fun WhiteCloseButton(onClick: () -> Unit) {
     Box(
         modifier = Modifier
-            .size(40.dp)
+            .size(26.dp)
             .clip(CircleShape)
-            .background(Color.White)
+            .background(Color.White.copy(alpha = 0.94f))
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null
@@ -2261,7 +2344,7 @@ private fun WhiteCloseButton(onClick: () -> Unit) {
             imageVector = Icons.Outlined.Close,
             contentDescription = "Close",
             tint = Color(0xFF2B2622),
-            modifier = Modifier.size(22.dp)
+            modifier = Modifier.size(15.dp)
         )
     }
 }
@@ -2292,63 +2375,103 @@ private fun EmojiGlassPopup(
     recents: List<String>,
     onPick: (String) -> Unit,
     onSearch: () -> Unit,
-    onClose: () -> Unit
+    onClose: () -> Unit,
+    backdrop: (@Composable () -> Unit)? = null
 ) {
-    val shape = RoundedCornerShape(28.dp)
+    val shape = RoundedCornerShape(24.dp)
     val quick = remember(recents.toList()) {
         (recents + EMOJIS).distinct().take(10)
     }
-    Column(
+    Box(
         modifier = Modifier
             .fillMaxSize()
-            .emojiGlass(shape, pal)
+            .emojiGlass(shape, pal, solidBase = backdrop != null)
             // swallow touches so nothing under the popup gets typed
             .pointerInput(Unit) { detectTapGestures { } }
-            .padding(horizontal = 12.dp, vertical = 12.dp)
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            SearchPill(Modifier.weight(1f), "Search Emoji", dim = true, onClick = onSearch)
-            WhiteCloseButton(onClose)
+        if (backdrop != null) {
+            // blurred copy of what is behind (the keys), not touchable
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .clipToBounds()
+                    .clearAndSetSemantics { }
+                    .pointerInput(Unit) {
+                        awaitPointerEventScope {
+                            while (true) {
+                                val e = awaitPointerEvent(PointerEventPass.Initial)
+                                e.changes.forEach { it.consume() }
+                            }
+                        }
+                    }
+            ) { backdrop() }
+            // smoky tint over the blur
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .background(Brush.verticalGradient(listOf(Color(0xFF2B2622).copy(alpha = 0.52f), Color(0xFF1B1815).copy(alpha = 0.60f))))
+                    .drawBehind {
+                        drawRect(
+                            Brush.linearGradient(
+                                0f to Color.White.copy(alpha = 0.14f),
+                                0.45f to Color.Transparent,
+                                1f to Color.White.copy(alpha = 0.05f),
+                                start = Offset.Zero,
+                                end = Offset(size.width, size.height)
+                            )
+                        )
+                    }
+            )
         }
-        Spacer(Modifier.height(8.dp))
-        LazyVerticalGrid(
-            columns = GridCells.Fixed(5),
+        Column(
             modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f)
-                .graphicsLayer { compositingStrategy = androidx.compose.ui.graphics.CompositingStrategy.Offscreen }
-                .drawWithContent {
-                    drawContent()
-                    val fade = 30.dp.toPx().coerceAtMost(size.height)
-                    drawRect(
-                        brush = Brush.verticalGradient(
-                            colors = listOf(Color.Black, Color.Transparent),
-                            startY = size.height - fade,
-                            endY = size.height
-                        ),
-                        topLeft = Offset(0f, size.height - fade),
-                        size = Size(size.width, fade),
-                        blendMode = androidx.compose.ui.graphics.BlendMode.DstIn
-                    )
-                },
-            contentPadding = PaddingValues(bottom = 28.dp)
+                .fillMaxSize()
+                .padding(horizontal = 10.dp, vertical = 10.dp)
         ) {
-            gridItems(quick) { e -> EmojiCell(e, onPick) }
-            item(span = { GridItemSpan(maxLineSpan) }) {
-                Box(
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 8.dp)
-                        .height(1.dp)
-                        .background(Color.White.copy(alpha = 0.28f))
-                )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                SearchPill(Modifier.weight(1f), "Search Emoji", dim = true, onClick = onSearch)
+                WhiteCloseButton(onClose)
             }
-            if (data != null) {
-                data.categories.forEach { c -> gridItems(c.emojis) { e -> EmojiCell(e, onPick) } }
+            Spacer(Modifier.height(8.dp))
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(5),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .graphicsLayer { compositingStrategy = androidx.compose.ui.graphics.CompositingStrategy.Offscreen }
+                    .drawWithContent {
+                        drawContent()
+                        val fade = 30.dp.toPx().coerceAtMost(size.height)
+                        drawRect(
+                            brush = Brush.verticalGradient(
+                                colors = listOf(Color.Black, Color.Transparent),
+                                startY = size.height - fade,
+                                endY = size.height
+                            ),
+                            topLeft = Offset(0f, size.height - fade),
+                            size = Size(size.width, fade),
+                            blendMode = androidx.compose.ui.graphics.BlendMode.DstIn
+                        )
+                    },
+                contentPadding = PaddingValues(bottom = 28.dp)
+            ) {
+                gridItems(quick) { e -> EmojiCell(e, onPick) }
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 8.dp)
+                            .height(1.dp)
+                            .background(Color.White.copy(alpha = 0.28f))
+                    )
+                }
+                if (data != null) {
+                    data.categories.forEach { c -> gridItems(c.emojis) { e -> EmojiCell(e, onPick) } }
+                }
             }
         }
     }
@@ -2371,12 +2494,12 @@ private fun EmojiSearchCard(
             .width(width)
             .emojiGlass(shape, pal)
             .pointerInput(Unit) { detectTapGestures { } }
-            .padding(horizontal = 12.dp, vertical = 10.dp)
+            .padding(horizontal = 10.dp, vertical = 8.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             SearchPill(
                 Modifier.weight(1f),
