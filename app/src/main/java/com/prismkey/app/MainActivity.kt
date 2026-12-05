@@ -173,7 +173,7 @@ private fun SettingsScreen(
                         previewText = "",
                         translatedPreview = null,
                         isAiLoading = false,
-                        enToMm = true,
+                        translateDir = 0,
                         suggestions = emptyList(),
                         clipboardHistory = prefs.getClipboardHistory(),
                         quickNotes = prefs.getQuickNotes(),

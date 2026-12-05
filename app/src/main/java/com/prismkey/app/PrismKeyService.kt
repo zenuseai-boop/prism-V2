@@ -29,6 +29,7 @@ import androidx.core.content.FileProvider
 import androidx.core.view.inputmethod.EditorInfoCompat
 import androidx.core.view.inputmethod.InputConnectionCompat
 import androidx.core.view.inputmethod.InputContentInfoCompat
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
@@ -112,7 +113,7 @@ class PrismKeyService :
     private val previewTextState = mutableStateOf("")
     private val translatedPreviewState = mutableStateOf<String?>(null)
     private val isAiLoadingState = mutableStateOf(false)
-    private val enToMmState = mutableStateOf(true)
+    private val translateDirState = mutableIntStateOf(0)
     private val appContextState = mutableStateOf(AppContextMode.GENERAL)
     private val suggestionsState = mutableStateOf<List<String>>(emptyList())
     private val clipboardState = mutableStateOf<List<String>>(emptyList())
@@ -368,7 +369,7 @@ class PrismKeyService :
                     previewText = previewTextState.value,
                     translatedPreview = translatedPreviewState.value,
                     isAiLoading = isAiLoadingState.value,
-                    enToMm = enToMmState.value,
+                    translateDir = translateDirState.intValue,
                     suggestions = suggestionsState.value,
                     clipboardHistory = clipboardState.value,
                     quickNotes = notesState.value,
@@ -379,7 +380,7 @@ class PrismKeyService :
                     onEnter = { handleEnter() },
                     onSpace = { handleSpace() },
                     onMoveCursor = { delta -> handleMoveCursor(delta) },
-                    onToggleTranslateDir = { enToMmState.value = !enToMmState.value },
+                    onToggleTranslateDir = { translateDirState.intValue = (translateDirState.intValue + 1) % com.prismkey.app.engine.AiClient.DIR_COUNT },
                     onTranslateTrigger = { triggerInlineTranslate() },
                     onApplyTranslated = { applyReplacementText(it) },
                     onAiRewrite = { style -> triggerAiRewrite(style) },
@@ -414,6 +415,7 @@ class PrismKeyService :
                     onVoiceToggle = { voiceEngine.toggle() },
                     onVoiceEffect = { voiceEngine.setEffect(it) },
                     onVoiceSend = { voiceEngine.send() },
+                    onVoiceLang = { voiceEngine.setLanguage(it) },
                     onKeysTop = { t ->
                         if (keysTop != t) {
                             keysTop = t
@@ -598,6 +600,9 @@ class PrismKeyService :
         }
         vibrateLight()
         if (translatedPreviewState.value != null) translatedPreviewState.value = null
+        if (key == "\u104B" || key == "\u104A") {
+            ic.getTextBeforeCursor(60, 0)?.toString()?.dropLast(1)?.let { learnMyanmarBeforeCursor(it) }
+        }
 
         // Inline calculator ("15000*3=") is the only case that needs to read the text back immediately.
         if (key == "=") {
@@ -616,7 +621,19 @@ class PrismKeyService :
         val trimmed = before.trimEnd()
         if (trimmed.isEmpty()) return null
         val w = trimmed.substringAfterLast(' ').substringAfterLast('\n')
+        // Myanmar: the last run of Myanmar letters (without ။ ၊ and digits)
+        val my = w.trimEnd('\u104A', '\u104B').takeLastWhile { it in '\u1000'..'\u103F' || it in '\u1050'..'\u109F' }
+        if (my.length >= 2) return my
         return w.takeLastWhile { it.isLetter() || it == '\'' }.ifEmpty { null }
+    }
+
+    /** Remember the Myanmar phrase just before the cursor so the next time a letter or two brings it up. */
+    private fun learnMyanmarBeforeCursor(before: String) {
+        val tok = before.substringAfterLast(' ').substringAfterLast('\n')
+            .trimEnd('\u104A', '\u104B')
+        val run = tok.takeLastWhile { it in '\u1000'..'\u103F' || it in '\u1050'..'\u109F' }
+        if (run.length < 2) return
+        engine.learn(previousWordOf(before.dropLast(tok.length)), run)
     }
 
     private fun handleSpace() {
@@ -651,7 +668,8 @@ class PrismKeyService :
             }
             if (!done) {
                 ic.commitText(" ", 1)
-                if (word.isNotEmpty()) engine.learn(prevWord, word)
+                if (word.isNotEmpty() && word.none { it in '\u1000'..'\u109F' }) engine.learn(prevWord, word)
+                learnMyanmarBeforeCursor(before)
             }
         }
         updatePreviewAndSuggestions()
@@ -716,6 +734,7 @@ class PrismKeyService :
     private fun handleEnter() {
         mmPrefix = false
         vibrateLight()
+        currentInputConnection?.getTextBeforeCursor(60, 0)?.toString()?.let { learnMyanmarBeforeCursor(it) }
         sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER)
         updatePreviewAndSuggestions()
     }
@@ -762,7 +781,7 @@ class PrismKeyService :
         if (text.isEmpty() || isAiLoadingState.value) return
         isAiLoadingState.value = true
         serviceScope.launch {
-            val res = AiClient.translate(text, enToMmState.value, AiConfig(prefs.aiBaseUrl, prefs.aiModel, prefs.geminiApiKey))
+            val res = AiClient.translate(text, translateDirState.intValue, AiConfig(prefs.aiBaseUrl, prefs.aiModel, prefs.geminiApiKey))
             isAiLoadingState.value = false
             translatedPreviewState.value = res.getOrElse { it.message ?: "Error" }
         }

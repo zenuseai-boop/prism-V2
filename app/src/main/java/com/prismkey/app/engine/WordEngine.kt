@@ -80,8 +80,29 @@ class WordEngine(context: Context) {
     private fun isLatinWord(w: String) =
         w.length in 2..24 && w.all { it in 'a'..'z' || it in 'A'..'Z' || it == '\'' }
 
+    /** A Myanmar word / phrase the user typed (letters + vowel signs only, no digits or punctuation). */
+    private fun isMyWord(w: String) =
+        w.length in 2..30 && w.all { it in '\u1000'..'\u103F' || it in '\u1050'..'\u109F' && it != '\u104A' && it != '\u104B' } &&
+            w.any { it in '\u1000'..'\u1021' }
+
+    /** The Myanmar words the user chose or typed most often (shown in Settings / for debugging). */
+    fun learnedMyanmarCount(): Int = userWords.keys.count { isMyWord(it) }
+
+    /** Call when a Myanmar phrase was finished (space, ။, Enter, or a suggestion chosen). */
+    fun learnMy(prev: String?, run: String) {
+        if (!isMyWord(run)) return
+        userWords[run] = (userWords[run] ?: 0) + 1
+        if (prev != null && isMyWord(prev)) {
+            val key = prev + "\t" + run
+            bigrams[key] = (bigrams[key] ?: 0) + 1
+        }
+        dirty++
+        if (dirty >= 8) flush()
+    }
+
     /** Call when a word was finished (space typed or suggestion chosen). */
     fun learn(prev: String?, word: String) {
+        if (isMyWord(word)) { learnMy(prev, word); return }
         val lw = word.lowercase()
         if (!isLatinWord(lw)) return
         userWords[lw] = (userWords[lw] ?: 0) + 1
@@ -183,13 +204,20 @@ class WordEngine(context: Context) {
     private fun isMyLetter(c: Char) = c in '\u1000'..'\u1021' || c == '\u1025' || c == '\u1027' || c == '\u103F'
 
     private fun suggestMyanmar(token: String, max: Int): List<Suggestion> {
-        if (my.isEmpty()) return emptyList()
         val start = (token.length - 16).coerceAtLeast(0)
         for (i in start until token.length) {
             if (!isMyLetter(token[i])) continue
             val suffix = token.substring(i)
             if (i > 0 && suffix.length < 2) continue
-            val hits = my.filter { it.length > suffix.length && it.startsWith(suffix) }.take(max)
+            // 1) words / phrases the user types often (a letter or two is enough)
+            val mine = userWords.entries
+                .filter { it.key.length > suffix.length && it.key.startsWith(suffix) && isMyWord(it.key) }
+                .sortedWith(compareByDescending<Map.Entry<String, Int>> { it.value }.thenBy { it.key.length })
+                .map { it.key }
+            // 2) built-in common words, the ones the user picked before first
+            val common = my.filter { it.length > suffix.length && it.startsWith(suffix) && it !in mine }
+                .sortedByDescending { userWords[it] ?: 0 }
+            val hits = (mine.take(2) + common + mine.drop(2)).distinct().take(max)
             if (hits.isNotEmpty()) return hits.map { Suggestion(it, suffix.length, appendSpace = false) }
         }
         return emptyList()

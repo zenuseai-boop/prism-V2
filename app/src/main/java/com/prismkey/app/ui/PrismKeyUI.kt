@@ -229,7 +229,7 @@ fun PrismKeyUI(
     previewText: String,
     translatedPreview: String?,
     isAiLoading: Boolean,
-    enToMm: Boolean,
+    translateDir: Int,
     suggestions: List<String>,
     clipboardHistory: List<String>,
     quickNotes: List<QuickNote>,
@@ -269,6 +269,7 @@ fun PrismKeyUI(
     onVoiceToggle: () -> Unit = {},
     onVoiceEffect: (String) -> Unit = {},
     onVoiceSend: () -> Unit = {},
+    onVoiceLang: (String) -> Unit = {},
     onKeysTop: (Int) -> Unit = {}
 ) {
     var lang by remember { mutableStateOf(KeyboardLang.EN) }
@@ -560,7 +561,8 @@ fun PrismKeyUI(
                                 onAbc = { voiceOpen = false },
                                 onToggle = onVoiceToggle,
                                 onEffect = onVoiceEffect,
-                                onSend = onVoiceSend
+                                onSend = onVoiceSend,
+                                onLang = onVoiceLang
                             )
                         } else if (activePanel != OverlayPanel.NONE) {
                             OverlayDrawer(
@@ -750,6 +752,7 @@ fun PrismKeyUI(
                                 .height(38.dp)
                                 .clip(RoundedCornerShape(percent = 50))
                                 .background(pal.pill)
+                                .aiFlowGlow(isAiLoading)
                                 .border(0.7.dp, pal.keyBorderBottom, RoundedCornerShape(percent = 50))
                                 .clickable(
                                     interactionSource = remember { MutableInteractionSource() },
@@ -811,7 +814,7 @@ fun PrismKeyUI(
                                     .padding(horizontal = 5.dp, vertical = 2.dp)
                             ) {
                                 Text(
-                                    text = if (enToMm) "EN ⇄ MM" else "MM ⇄ EN",
+                                    text = com.prismkey.app.engine.AiClient.dirLabel(translateDir),
                                     color = Color.White,
                                     fontSize = 7.sp,
                                     softWrap = false,
@@ -1976,7 +1979,7 @@ private fun EmojiCircle(emoji: String, pal: GlassPalette, iconRes: Int? = null, 
                 modifier = Modifier.size(18.dp)
             )
         } else {
-            Text(emoji, fontSize = 14.sp)
+            EmojiGlyph(emoji, 14.sp)
         }
     }
 }
@@ -2011,7 +2014,7 @@ private fun EmojiPairPill(emojis: List<String>, pal: GlassPalette, onPick: (Stri
                         indication = null
                     ) { onPick(e) },
                 contentAlignment = Alignment.Center
-            ) { Text(e, fontSize = 14.sp) }
+            ) { EmojiGlyph(e, 14.sp) }
         }
     }
 }
@@ -2067,7 +2070,7 @@ private fun EmojiSearchBar(
                                 .clip(CircleShape)
                                 .clickable { onPick(e) },
                             contentAlignment = Alignment.Center
-                        ) { Text(e, fontSize = 20.sp) }
+                        ) { EmojiGlyph(e, 20.sp) }
                     }
                 }
             }
@@ -2096,7 +2099,7 @@ private fun EmojiPanel(
         LazyColumn(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             items(EMOJIS.chunked(8)) { row ->
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                    row.forEach { e -> Text(e, fontSize = 22.sp, modifier = Modifier.clickable { onPick(e) }) }
+                    row.forEach { e -> EmojiGlyph(e, 22.sp, modifier = Modifier.clickable { onPick(e) }) }
                 }
             }
         }
@@ -2159,7 +2162,7 @@ private fun EmojiPanel(
                         .aspectRatio(1f)
                         .clickable { onPick(e) },
                     contentAlignment = Alignment.Center
-                ) { Text(e, fontSize = 24.sp) }
+                ) { EmojiGlyph(e, 24.sp) }
             }
         }
     }
@@ -2361,7 +2364,7 @@ private fun EmojiCell(e: String, onPick: (String) -> Unit) {
             .graphicsLayer { scaleX = sc; scaleY = sc }
             .clickable(interactionSource = src, indication = null) { onPick(e) },
         contentAlignment = Alignment.Center
-    ) { Text(e, fontSize = 25.sp) }
+    ) { EmojiGlyph(e, 25.sp) }
 }
 
 /**
@@ -2380,7 +2383,7 @@ private fun EmojiGlassPopup(
 ) {
     val shape = RoundedCornerShape(24.dp)
     val quick = remember(recents.toList()) {
-        (recents + EMOJIS).distinct().take(10)
+        (recents.take(5) + EmojiArt.primary + recents.drop(5) + EMOJIS).distinct().take(20)
     }
     Box(
         modifier = Modifier
@@ -2530,7 +2533,7 @@ private fun EmojiSearchCard(
                                     indication = null
                                 ) { onPick(e) },
                             contentAlignment = Alignment.Center
-                        ) { Text(e, fontSize = 26.sp) }
+                        ) { EmojiGlyph(e, 26.sp) }
                     }
                 }
             }

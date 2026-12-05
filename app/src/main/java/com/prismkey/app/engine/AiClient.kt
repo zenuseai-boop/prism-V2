@@ -29,8 +29,23 @@ object AiClient {
 
     private const val NEED_SETUP = "AI မသတ်မှတ်ရသေးပါ (PrismKey App > AI Features မှာ API Key နဲ့ Model ထည့်ပါ)"
 
-    suspend fun translate(text: String, enToMm: Boolean, cfg: AiConfig): Result<String> {
-        val direction = if (enToMm) "English to natural Burmese (Unicode)" else "Burmese to natural English"
+    /** 0 EN to MM, 1 MM to EN, 2 MM to KO, 3 KO to MM (tap the small chip above the keys to cycle). */
+    const val DIR_COUNT = 4
+
+    fun dirLabel(dir: Int): String = when (dir) {
+        0 -> "EN ➜ MM"
+        1 -> "MM ➜ EN"
+        2 -> "MM ➜ KO"
+        else -> "KO ➜ MM"
+    }
+
+    suspend fun translate(text: String, dir: Int, cfg: AiConfig): Result<String> {
+        val direction = when (dir) {
+            0 -> "English to natural Burmese (Myanmar Unicode)"
+            1 -> "Burmese (Myanmar Unicode) to natural English"
+            2 -> "Burmese (Myanmar Unicode) to natural Korean (Hangul)"
+            else -> "Korean to natural Burmese (Myanmar Unicode)"
+        }
         val prompt = "Translate the following text from $direction. Return ONLY the translated text without quotes or explanations:\n$text"
         return chat(prompt, cfg)
     }

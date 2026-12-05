@@ -11,8 +11,8 @@ android {
         applicationId = "com.prismkey.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 5
-        versionName = "1.7.0"
+        versionCode = 8
+        versionName = "1.28.0"
     }
 
     buildTypes {

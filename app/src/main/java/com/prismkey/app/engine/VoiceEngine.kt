@@ -44,7 +44,9 @@ data class VoiceUi(
     /** Length of the voice message being recorded. */
     val seconds: Int = 0,
     /** Status / error line shown instead of the title. */
-    val message: String? = null
+    val message: String? = null,
+    /** Dictation language tag: "my-MM" or "en-US". */
+    val lang: String = "en-US"
 )
 
 /**
@@ -85,6 +87,7 @@ class VoiceEngine(
 
     fun open(languageTag: String) {
         lang = languageTag
+        update { it.copy(lang = languageTag) }
         if (!hasMic()) {
             update { it.copy(phase = VoicePhase.IDLE, message = "Microphone ခွင့်ပြုချက် လိုအပ်ပါတယ်") }
             onNeedPermission()
@@ -97,6 +100,19 @@ class VoiceEngine(
 
     /** After the permission dialog was accepted. */
     fun retry() = open(lang)
+
+    /** Switch the dictation language while the panel is open (မြန်မာ <-> English). */
+    fun setLanguage(languageTag: String) {
+        if (languageTag == lang && wantListening) return
+        lang = languageTag
+        update { it.copy(lang = languageTag, message = null) }
+        if (ui.phase == VoicePhase.RECORDING || ui.phase == VoicePhase.PROCESSING) return
+        wantListening = true
+        quietErrors = 0
+        destroyRecognizer()
+        handler.removeCallbacksAndMessages(null)
+        if (hasMic()) startRecognizer()
+    }
 
     fun close() {
         wantListening = false
@@ -153,7 +169,7 @@ class VoiceEngine(
             return
         }
         destroyRecognizer()
-        val r = try { SpeechRecognizer.createSpeechRecognizer(ctx) } catch (e: Exception) { null }
+        val r = createRecognizer()
         if (r == null) {
             wantListening = false
             update { it.copy(phase = VoicePhase.IDLE, message = "Voice recognition စတင်မရပါ") }
@@ -164,6 +180,9 @@ class VoiceEngine(
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, lang)
+            putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, lang)
+            putExtra(RecognizerIntent.EXTRA_SUPPORTED_LANGUAGES, arrayListOf(lang))
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, ctx.packageName)
@@ -175,6 +194,20 @@ class VoiceEngine(
             wantListening = false
             update { it.copy(phase = VoicePhase.IDLE, message = "Voice recognition စတင်မရပါ") }
         }
+    }
+
+    /** Google's recogniser knows Burmese; some phones default to another one (Bixby ...), so pick Google when it is installed. */
+    private fun createRecognizer(): SpeechRecognizer? {
+        try {
+            val svc = Intent(android.speech.RecognitionService.SERVICE_INTERFACE)
+            val google = ctx.packageManager.queryIntentServices(svc, 0)
+                .firstOrNull { it.serviceInfo.packageName == "com.google.android.googlequicksearchbox" }
+            if (google != null) {
+                val cn = android.content.ComponentName(google.serviceInfo.packageName, google.serviceInfo.name)
+                return SpeechRecognizer.createSpeechRecognizer(ctx, cn)
+            }
+        } catch (e: Exception) { }
+        return try { SpeechRecognizer.createSpeechRecognizer(ctx) } catch (e: Exception) { null }
     }
 
     private fun restartSoon(delayMs: Long) {
@@ -229,6 +262,13 @@ class VoiceEngine(
                         wantListening = false
                         update { it.copy(phase = VoicePhase.IDLE, message = null) }
                     } else if (wantListening) restartSoon(200)
+                }
+                12, 13 -> { // LANGUAGE_NOT_SUPPORTED / LANGUAGE_UNAVAILABLE
+                    wantListening = false
+                    val msg = if (lang.startsWith("my"))
+                        "မြန်မာ voice မရသေးပါ - Google app > Settings > Voice > Languages မှာ Burmese ထည့်ပြီး offline pack ဒေါင်းပါ"
+                    else "ဒီဘာသာစကား voice မရပါ"
+                    update { it.copy(phase = VoicePhase.IDLE, message = msg) }
                 }
                 SpeechRecognizer.ERROR_RECOGNIZER_BUSY, SpeechRecognizer.ERROR_CLIENT -> {
                     if (wantListening) restartSoon(600)
