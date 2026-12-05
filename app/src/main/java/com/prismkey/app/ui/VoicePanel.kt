@@ -1,6 +1,7 @@
 package com.prismkey.app.ui
 
 import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
@@ -81,7 +82,7 @@ internal fun VoicePanel(
     val level by animateFloatAsState(voice.level, tween(110), label = "voiceLevel")
     val amp by animateFloatAsState(if (active) 0.16f + level * 0.84f else 0.06f, tween(160), label = "voiceAmp")
     val inf = rememberInfiniteTransition(label = "voiceWave")
-    val phase by inf.animateFloat(
+    val phase: Float by inf.animateFloat(
         initialValue = 0f,
         targetValue = (2.0 * PI).toFloat(),
         animationSpec = infiniteRepeatable(tween(1800, easing = LinearEasing)),
@@ -139,7 +140,7 @@ internal fun VoicePanel(
                     while (x <= w) {
                         val t = x / w
                         val env = sin(PI.toFloat() * t)
-                        val y = mid + sin(t * 2f * PI.toFloat() * f + phase * (1f + idx * 0.5f) + idx) *
+                        val y: Float = mid + sin(t * 2f * PI.toFloat() * f + phase * (1f + idx * 0.5f) + idx) *
                             (h * 0.46f) * amp * a * env * env
                         if (first) {
                             path.moveTo(x, y)
